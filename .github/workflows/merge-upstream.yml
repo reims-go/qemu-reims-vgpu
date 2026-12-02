@@ -22,7 +22,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET_BRANCH: codex/intel-vm-suspend
+          TARGET_BRANCH: intel-vm-suspend
           UPSTREAM_REPO: steelbrain/qemu-reims-vgpu
           UPSTREAM_BRANCH: steelbrain/reims-vgpu-rebase-2
           GIT_AUTHOR_NAME: YXC0915
