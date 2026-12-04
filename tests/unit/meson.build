@@ -27,6 +27,10 @@ tests = {
   'test-cutils': [],
   # all code tested by test-dsound-ring is inside audio/dsound-ring.h
   'test-dsound-ring': [],
+  # all code tested by test-reims-pointer is inside hw/display/reims-pointer.h
+  'test-reims-pointer': [],
+  # all code tested by test-whpx-mmio is inside target/i386/whpx/whpx-mmio.h
+  'test-whpx-mmio': [],
   'test-div128': [],
   'test-shift128': [],
   'test-mul64': [],
@@ -139,6 +143,7 @@ if have_system
     'test-opts-visitor': [testqapi],
     'test-xs-node': [qom],
     'test-virtio-dmabuf': [meson.project_source_root() / 'hw/display/virtio-dmabuf.c'],
+    'test-audio-rate': [meson.project_source_root() / 'audio/mixeng.c', genh, libm],
     'test-qmp-cmds': [testqapi],
     'test-xbzrle': [migration],
     'test-util-sockets': ['socket-helpers.c'],
