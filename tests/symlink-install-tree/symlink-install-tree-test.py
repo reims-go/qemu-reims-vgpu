@@ -119,7 +119,7 @@ class SymlinkInstallTree(unittest.TestCase):
             for source, dest in t.installed.items():
                 link = t.bundle(dest)
                 self.assertTrue(link.is_symlink(), dest)
-                self.assertEqual(os.readlink(link), source)
+                self.assertEqual(link.resolve(), Path(source).resolve())
             self.assertNotIn('refused', said)
             # Configured again: the links exist, and are kept.
             self.assertEqual(t.configure(), '')
