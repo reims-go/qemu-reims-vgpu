@@ -67,13 +67,19 @@
  * The device has the displays property's count of displays, 1 to
  * RVG_GRAPHICS_DISPLAYS_MAX (1 by default), display i head i of QEMU's UI,
  * with a console of its own. Under -display none the library opens a window
- * for each display, unless REIMS_VGPU_WINDOW is "0": each opens at the
- * resolution property's size, "<width>x<height>" (1920x1080 without it), then
- * keeps the size the person gives it, and the guest follows it. A window's
- * input reaches the guest through its display's console. A console shows what
- * its display shows, read back from the library on a thread of the device's
- * pool at each of its updates (rvg_graphics_device_read_display_at): QEMU's
- * own displays and its screendump of the console's head read it there. A
+ * for each display, unless REIMS_VGPU_WINDOW is "0": each opens at its size
+ * of the resolution property, "<width>x<height>" for every display or a
+ * comma-separated list of one size per display, in the displays' order
+ * (1920x1080 without it; QEMU's command line writes each comma ",,"), then
+ * keeps the size the person gives it, and the guest follows it. With no
+ * window (REIMS_VGPU_WINDOW "0", or another display of QEMU's), each display
+ * offers the guest its size of the resolution property as its mode, at 60 Hz
+ * (the config's headless mode, or with several sizes each display's own).
+ * A window's input reaches the guest through its display's console. A
+ * console shows what its display shows, read back from the library on a
+ * thread of the device's pool at each of its updates
+ * (rvg_graphics_device_read_display_at): QEMU's own displays and its
+ * screendump of the console's head read it there. A
  * read waits for its draw on the GPU; one still waiting 3 s after it started
  * is late, and a screendump is answered then with what the console shows, so
  * that the QMP monitors, which wait for the screendump's command, go on. Each
@@ -86,7 +92,10 @@
  * At QEMU's quit, once the VM stopped for good, the device is torn down
  * (reims_graphics_pci_vm_state_change): every pool piece leaves the guest's
  * address space, and the library's release of its last device lets go of
- * the GPU device before the process exits. A read of a
+ * the GPU device before the process exits. A quit of a VM that was not
+ * running (paused, stopped, or paused by a shutdown whose action pauses)
+ * tears it down at the end of QEMU's cleanup instead
+ * (reims_graphics_pci_cleanup). A read of a
  * display still waiting for the GPU 5 s into the teardown keeps the device to
  * the exit instead, so a GPU that stopped answering does not hold the quit.
  * Whether released or kept, the library is quiesced at the end of QEMU's
@@ -141,6 +150,7 @@
 #include "reims-graphics-pci-kvm.h"
 #endif
 #include "reims-graphics-pci-prefault.h"
+#include "reims-pointer.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include <reims_vgpu.h>
@@ -249,7 +259,11 @@ struct ReimsGraphicsPCIState {
     QSIMPLEQ_HEAD(, ReimsGraphicsEvent) events; /* event_lock protected */
     QEMUBH *event_bh;
 
-    char *resolution; /* the property: each window's first size, or NULL */
+    /*
+     * The property: each window's first size, or each display's mode with
+     * no window, one size for every display or one for each; or NULL.
+     */
+    char *resolution;
     uint32_t displays; /* the property: 1 to RVG_GRAPHICS_DISPLAYS_MAX */
 
     /* Mutable state (BQL protected) */
@@ -604,11 +618,16 @@ static void reims_graphics_input_pointer(ReimsGraphicsPCIState *s,
     uint16_t width = MAX(event->pointer.width, 1);
     uint16_t height = MAX(event->pointer.height, 1);
 
-    /* QEMU's input layer does not clamp absolute axes. */
+    /*
+     * QEMU's input layer does not clamp absolute axes, and the last pixel
+     * goes as the tablet's maximum (reims-pointer.h).
+     */
     qemu_input_queue_abs(con, INPUT_AXIS_X,
-                         MIN(event->pointer.x, width - 1), 0, width);
+                         reims_pointer_axis(event->pointer.x, width),
+                         0, width);
     qemu_input_queue_abs(con, INPUT_AXIS_Y,
-                         MIN(event->pointer.y, height - 1), 0, height);
+                         reims_pointer_axis(event->pointer.y, height),
+                         0, height);
     qemu_input_update_buttons(con, button_map, s->input_buttons,
                               event->pointer.buttons);
     s->input_buttons = event->pointer.buttons;
@@ -957,31 +976,52 @@ static void reims_graphics_cursor_move_cb(void *ctx)
 }
 
 /*
- * The window's first size, from the resolution property: NULL is 0x0, which
- * the library opens at 1920x1080, else "<width>x<height>", each 1 to 65535
- * pixels.
+ * Each display's window's first size, or its mode where the device has no
+ * window, from the resolution property, into sizes[0 .. displays - 1]: NULL
+ * is 0x0 for every display, which the library takes as 1920x1080; else
+ * "<width>x<height>", each 1 to 65535 pixels, for every display, or a
+ * comma-separated list of exactly one such size per display. *count is how
+ * many sizes the property gives: 1 for NULL and for one size.
  */
-static bool reims_graphics_parse_resolution(const char *str, uint16_t *width,
-                                            uint16_t *height, Error **errp)
+static bool reims_graphics_parse_resolution(const char *str, uint32_t displays,
+                                            RvgDisplayCoord *sizes,
+                                            uint32_t *count, Error **errp)
 {
+    g_auto(GStrv) parts = NULL;
     const char *endptr;
+    uint32_t i, n;
     int w, h;
 
-    *width = 0;
-    *height = 0;
+    memset(sizes, 0, displays * sizeof(*sizes));
+    *count = 1;
     if (str == NULL) {
         return true;
     }
-    if (qemu_strtoi(str, &endptr, 10, &w) || w <= 0 || w > UINT16_MAX ||
-        *endptr != 'x' ||
-        qemu_strtoi(endptr + 1, &endptr, 10, &h) || h <= 0 ||
-        h > UINT16_MAX || *endptr != '\0') {
-        error_setg(errp, "%s: resolution must be <width>x<height>, each 1 to "
-                   "65535 pixels, not '%s'", TYPE_REIMS_GRAPHICS_PCI, str);
+    parts = g_strsplit(str, ",", -1);
+    n = g_strv_length(parts);
+    if (n != 1 && n != displays) {
+        error_setg(errp, "%s: resolution gives %" PRIu32 " sizes for %" PRIu32
+                   " display%s: give one size for every display, or one for "
+                   "each, not '%s'", TYPE_REIMS_GRAPHICS_PCI, n, displays,
+                   displays == 1 ? "" : "s", str);
         return false;
     }
-    *width = w;
-    *height = h;
+    for (i = 0; i < n; i++) {
+        if (qemu_strtoi(parts[i], &endptr, 10, &w) || w <= 0 ||
+            w > UINT16_MAX || *endptr != 'x' ||
+            qemu_strtoi(endptr + 1, &endptr, 10, &h) || h <= 0 ||
+            h > UINT16_MAX || *endptr != '\0') {
+            error_setg(errp, "%s: resolution must be <width>x<height>, each 1 "
+                       "to 65535 pixels, not '%s'", TYPE_REIMS_GRAPHICS_PCI,
+                       parts[i]);
+            return false;
+        }
+        sizes[i] = (RvgDisplayCoord) { .x = w, .y = h };
+    }
+    for (i = n; i < displays; i++) {
+        sizes[i] = sizes[0];
+    }
+    *count = n;
     return true;
 }
 
@@ -1003,8 +1043,9 @@ static bool reims_graphics_window_wanted(void)
 
 /*
  * The vCPU calls the library itself: an access waits at most for the command
- * the control thread is taking, which waits for nothing of QEMU's, so it
- * needs no BQL. A DOORBELL write of a command queue's ring may answer the
+ * the control thread is taking, and a STATUS write of 0 also for the settle
+ * of the GPU work committed before it, neither of which waits for anything
+ * of QEMU's, so it needs no BQL. A DOORBELL write of a command queue's ring may answer the
  * queue's next command buffer on the vCPU and raise the interrupt there,
  * waiting for nothing and allocating nothing.
  */
@@ -1244,12 +1285,19 @@ static void reims_graphics_routes_close(ReimsGraphicsPCIState *s)
  * which the library fills with blocks of host memory as the pool grows: one
  * piece a block, each its own RAM region (so the flat view never merges two,
  * and an add or a removal touches no other piece's KVM slot or WHPX mapping),
- * owned by an object of its own, a ReimsGraphicsPoolPiece. The library asks
- * on its threads (pool_add, pool_remove); the asks are queued and carried out
- * on the main loop, under the BQL, in order. Under WHPX the add's hypervisor
- * map runs on the asking thread first, outside the BQL (whpx_map_ahead), and
- * so does a removal's unmap (whpx_unmap_before_del); under KVM, a removal's
- * slot delete (kvm_unmap_before_del).
+ * owned by an object of its own, a ReimsGraphicsPoolPiece. Each is a RAM
+ * device: a block is the GPU's memory, which an IOMMU may refuse to map (a
+ * host mapping of a dma-buf), and vfio's listener, which maps every RAM
+ * section for a passed-through device's DMA, takes a refused map of a RAM
+ * device as a warning, where at run time it ends QEMU for any other RAM
+ * (hw/vfio/listener.c). A RAM device is otherwise RAM here: KVM's and WHPX's
+ * maps, TCG's and a device's DMA (memory_access_is_direct) take it as any.
+ *
+ * The library asks on its threads (pool_add, pool_remove); the asks are queued
+ * and carried out on the main loop, under the BQL, in order. Under WHPX the
+ * add's hypervisor map runs on the asking thread first, outside the BQL
+ * (whpx_map_ahead), and so does a removal's unmap (whpx_unmap_before_del);
+ * under KVM, a removal's slot delete (kvm_unmap_before_del).
  *
  * A piece leaves the guest's address space at its removal, under the BQL, but
  * a flat view of an older generation or a device's DMA map
@@ -1390,9 +1438,9 @@ static bool reims_graphics_pool_add(ReimsGraphicsPCIState *s,
     piece = REIMS_GRAPHICS_POOL_PIECE(object_new(TYPE_REIMS_GRAPHICS_POOL_PIECE));
     piece->s = s;
     piece->gpa = ask->gpa;
-    memory_region_init_ram_ptr(&piece->mr, OBJECT(piece),
-                               "reims-graphics-pci.pool-piece", ask->size,
-                               ask->host);
+    memory_region_init_ram_device_ptr(&piece->mr, OBJECT(piece),
+                                      "reims-graphics-pci.pool-piece",
+                                      ask->size, ask->host);
     qemu_ram_unset_migratable(piece->mr.ram_block);
     /*
      * Inside the add's transaction: on its own, set_unmergeable commits
@@ -2337,14 +2385,15 @@ static void reims_graphics_pci_check_low_ram(void)
  * runs no more of the device's MMIO.
  *
  * A shutdown whose action pauses the VM (-action shutdown=pause,
- * -no-shutdown) keeps the device, which the guest uses again after a reset,
- * and then so does its quit, as does a quit of a VM stopped before it: no
- * handler hears it. The device then stays to the exit. So does it when a read
- * of a display under way still waits for the GPU 5 s into the teardown
- * (reims_graphics_pci_teardown). Either way the library's quiesce at the end
- * of QEMU's cleanup (reims_graphics_pci_cleanup) stops its GPU work, and QEMU
- * then ends with _exit, so the driver's exit handlers never run with the GPU
- * device live.
+ * -no-shutdown) keeps the device, which the guest uses again after a reset.
+ * Its quit, as a quit of a VM stopped before it (paused, or never started
+ * past -S), stops no running VM, so no handler hears it: the end of QEMU's
+ * cleanup tears such a device down (reims_graphics_pci_cleanup). A read of a
+ * display under way that still waits for the GPU 5 s into the teardown
+ * (reims_graphics_pci_teardown) keeps the device to the exit; the library's
+ * quiesce at the end of QEMU's cleanup then stops its GPU work, and QEMU ends
+ * with _exit, so the driver's exit handlers never run with the GPU device
+ * live.
  */
 static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
                                                RunState state)
@@ -2419,21 +2468,53 @@ static bool reims_graphics_pci_exit_hooked;
 static bool reims_graphics_pci_cleaned_up;
 
 /*
+ * Adds @obj to the list at @opaque where it is a device no teardown ran for:
+ * one whose VM was not running at the quit
+ * (reims_graphics_pci_vm_state_change), so its VM state handler is still
+ * set. For object_child_foreach_recursive, which the teardown, closing the
+ * device's consoles, must not run inside.
+ */
+static int reims_graphics_pci_find_left(Object *obj, void *opaque)
+{
+    GSList **left = opaque;
+    ReimsGraphicsPCIState *s = (ReimsGraphicsPCIState *)
+        object_dynamic_cast(obj, TYPE_REIMS_GRAPHICS_PCI);
+
+    if (s && s->vm_state) {
+        *left = g_slist_prepend(*left, s);
+    }
+    return 0;
+}
+
+/*
  * At the end of QEMU's cleanup (qemu_add_cleanup_notifier), on every quit
- * that reaches it: once the device was released, and where it stays to the
- * exit (a shutdown action that pauses, a quit of a stopped VM, a read of a
- * display that kept it, reims_graphics_pci_vm_state_change). That is before
- * exit() runs any exit handler, so before the GPU driver's: QEMU's own exit
- * notifiers run after the driver's, from a handler registered before it
- * loaded. Where the release let go of the GPU device, the quiesce answers
- * true and the exit goes on. Where the library still holds one, it answers
- * false, and QEMU ends with _exit and the cleanup's exit status, after its
- * own exit work (reims_graphics_pci_end).
+ * that reaches it, with the BQL held. A device whose VM was not running at
+ * the quit (paused, stopped before it, or paused by a shutdown whose action
+ * pauses: reims_graphics_pci_vm_state_change) is torn down first, as a
+ * running VM's is at its stop, so the library's release of its last device
+ * lets go of the GPU device. That is before exit() runs any exit handler, so
+ * before the GPU driver's: QEMU's own exit notifiers run after the driver's,
+ * from a handler registered before it loaded. Where the release let go of
+ * the GPU device, the quiesce answers true and the exit goes on. Where the
+ * library still holds one (a read of a display that kept the device), it
+ * answers false, and QEMU ends with _exit and the cleanup's exit status,
+ * after its own exit work (reims_graphics_pci_end).
  */
 static void reims_graphics_pci_cleanup(Notifier *notifier, void *data)
 {
     int status = *(int *)data;
+    GSList *left = NULL;
 
+    object_child_foreach_recursive(object_get_root(),
+                                   reims_graphics_pci_find_left, &left);
+    for (GSList *l = left; l; l = l->next) {
+        ReimsGraphicsPCIState *s = l->data;
+
+        /* BAR 2 leaves the guest's address space first, as at a stop. */
+        memory_region_set_enabled(&s->region, false);
+        reims_graphics_pci_teardown(s, true);
+    }
+    g_slist_free(left);
     if (!reims_graphics_pci_quiesce("cleanup")) {
         reims_graphics_pci_end("cleanup", status);
     }
@@ -2691,8 +2772,9 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     };
     RvgMemoryMap memory_map;
     RvgStatus status;
-    uint16_t mode_width = 0;
-    uint16_t mode_height = 0;
+    /* Each display's size of the resolution property, and how many it gave */
+    RvgDisplayCoord sizes[RVG_GRAPHICS_DISPLAYS_MAX];
+    uint32_t size_count;
     uint8_t *base;
     uint64_t size;
     hwaddr pool_base = 0;
@@ -2708,13 +2790,13 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
                    s->displays);
         return;
     }
-    if (!reims_graphics_parse_resolution(s->resolution, &mode_width,
-                                         &mode_height, errp)) {
+    if (!reims_graphics_parse_resolution(s->resolution, s->displays, sizes,
+                                         &size_count, errp)) {
         return;
     }
     /*
-     * Under -display none, a window per display, each at the resolution
-     * property's size: the library opens it at that mode, and ignores the
+     * Under -display none, a window per display, each at its size of the
+     * resolution property: the library opens it at that mode, and ignores the
      * flags.
      */
     for (i = 0; i < s->displays; i++) {
@@ -2729,8 +2811,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         window_configs[i] = (RvgWindowConfig) {
             .struct_size = sizeof(window_configs[i]),
             .callbacks = &window_callbacks[i],
-            .mode_width = mode_width,
-            .mode_height = mode_height,
+            .mode_width = sizes[i].x,
+            .mode_height = sizes[i].y,
         };
         if (i > 0) {
             display_windows[i - 1] = &window_configs[i];
@@ -2740,6 +2822,14 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     if (window) {
         config.window = &window_configs[0];
         config.display_windows = s->displays > 1 ? display_windows : NULL;
+    } else {
+        /*
+         * With no window, each display offers its size of the resolution as
+         * its mode: one size for every display, or each display's own.
+         */
+        config.headless_mode_width = sizes[0].x;
+        config.headless_mode_height = sizes[0].y;
+        config.headless_modes = size_count > 1 ? sizes : NULL;
     }
     reims_graphics_pci_check_low_ram();
 
@@ -2794,6 +2884,14 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         reims_graphics_pool_room_machine(&pool_base, &pool_room)) {
         config.pool_physical_address = pool_base;
         config.pool_physical_length = pool_room;
+#ifdef CONFIG_LINUX
+        /*
+         * Blocks of host memory where KVM takes no cacheable mapping of the
+         * GPU's own memory as guest memory
+         * (reims_graphics_kvm_pool_host_memory).
+         */
+        config.pool_host_memory = reims_graphics_kvm_pool_host_memory();
+#endif
     }
 
     /* The windows' input runs from here on; the callbacks need the BHs. */
