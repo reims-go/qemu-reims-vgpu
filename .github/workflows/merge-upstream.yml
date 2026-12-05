@@ -2,7 +2,7 @@ name: Merge upstream updates
 
 on:
   schedule:
-    - cron: '11 */4 * * *'
+    - cron: '11 2 * * *'
   workflow_dispatch:
 
 permissions:
@@ -16,7 +16,7 @@ jobs:
   sync:
     if: github.repository == 'reims-go/qemu-reims-vgpu'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - name: Merge upstream into the maintenance branch
         shell: bash
