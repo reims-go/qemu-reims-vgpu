@@ -46,6 +46,11 @@ struct AioHandler {
     QLIST_ENTRY(AioHandler) node_poll;
 };
 
+bool aio_poll_disabled(AioContext *ctx)
+{
+    return qatomic_read(&ctx->poll_disable_cnt);
+}
+
 static void aio_remove_fd_handler(AioContext *ctx, AioHandler *node)
 {
     /*
