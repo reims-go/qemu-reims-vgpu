@@ -177,6 +177,75 @@ int whpx_first_vcpu_starting(CPUState *cpu)
     return 0;
 }
 
+static void whpx_print_stats(void)
+{
+    const char *env = getenv("REIMS_WHPX_STATS");
+    CPUState *c;
+    uint64_t fast_w = 0, fast_r = 0, slow = 0;
+    uint64_t pio = 0, msr = 0, cpuid = 0, eoi = 0, halt = 0, canceled = 0;
+    uint64_t hv_runtime = 0, hv_io = 0, hv_cpuid = 0, hv_msr = 0;
+    uint64_t hv_other = 0, hv_emul = 0, hv_npf = 0;
+    bool have_hv_counters = false;
+
+    if (!env || env[0] != '1') {
+        return;
+    }
+
+    CPU_FOREACH(c) {
+        AccelCPUState *vc = c->accel;
+        if (!vc) {
+            continue;
+        }
+        fast_w += vc->stats.mmio_fast_write;
+        fast_r += vc->stats.mmio_fast_read;
+        slow += vc->stats.mmio_slow;
+        pio += vc->stats.pio;
+        msr += vc->stats.msr;
+        cpuid += vc->stats.cpuid;
+        eoi += vc->stats.apic_eoi;
+        halt += vc->stats.halt;
+        canceled += vc->stats.canceled;
+
+        if (whp_dispatch.WHvGetVirtualProcessorCounters && whpx_global.partition) {
+            WHV_PROCESSOR_RUNTIME_COUNTERS rt = {};
+            WHV_PROCESSOR_ACTIVITY_COUNTERS act = {};
+            if (SUCCEEDED(whp_dispatch.WHvGetVirtualProcessorCounters(
+                    whpx_global.partition, c->cpu_index,
+                    WHvProcessorCounterSetRuntime, &rt, sizeof(rt), NULL))) {
+                hv_runtime += rt.TotalRuntime100ns;
+                have_hv_counters = true;
+            }
+            if (SUCCEEDED(whp_dispatch.WHvGetVirtualProcessorCounters(
+                    whpx_global.partition, c->cpu_index,
+                    WHvProcessorCounterSetIntercepts, &act, sizeof(act), NULL))) {
+                hv_io += act.IoInstructions.Count;
+                hv_cpuid += act.CpuidInstructions.Count;
+                hv_msr += act.MsrAccesses.Count;
+                hv_other += act.OtherIntercepts.Count;
+                hv_emul += act.EmulatedInstructions.Count;
+                hv_npf += act.NestedPageFaultIntercepts.Count;
+                have_hv_counters = true;
+            }
+        }
+    }
+
+    fprintf(stderr,
+            "[whpx-stats] mmio_fast_w=%" PRIu64 " mmio_fast_r=%" PRIu64
+            " mmio_slow=%" PRIu64 " pio=%" PRIu64 " msr=%" PRIu64
+            " cpuid=%" PRIu64 " apic_eoi=%" PRIu64 " halt=%" PRIu64
+            " canceled=%" PRIu64,
+            fast_w, fast_r, slow, pio, msr, cpuid, eoi, halt, canceled);
+    if (have_hv_counters) {
+        fprintf(stderr,
+                " hv_rt_ms=%" PRIu64 " hv_io=%" PRIu64 " hv_cpuid=%" PRIu64
+                " hv_msr=%" PRIu64 " hv_other=%" PRIu64 " hv_emul=%" PRIu64
+                " hv_npf=%" PRIu64,
+                hv_runtime / 10000, hv_io, hv_cpuid, hv_msr,
+                hv_other, hv_emul, hv_npf);
+    }
+    fprintf(stderr, "\n");
+}
+
 /*
  * This function is called when the last VCPU has finished running.
  * It is used to remove any previously set breakpoints from memory.
@@ -184,6 +253,7 @@ int whpx_first_vcpu_starting(CPUState *cpu)
 int whpx_last_vcpu_stopping(CPUState *cpu)
 {
     whpx_apply_breakpoints(whpx_global.breakpoints.breakpoints, cpu, false);
+    whpx_print_stats();
     return 0;
 }
 
@@ -580,6 +650,119 @@ static void whpx_log_sync(MemoryListener *listener,
     memory_region_set_dirty(mr, 0, int128_get64(section->size));
 }
 
+static void whpx_build_doorbell_match(MemoryRegionSection *section,
+                                      bool match_data, uint64_t data,
+                                      WHV_DOORBELL_MATCH_DATA *match,
+                                      bool *valid)
+{
+    uint64_t size = int128_get64(section->size);
+
+    memset(match, 0, sizeof(*match));
+    if (size > 8) {
+        *valid = false;
+        return;
+    }
+
+    match->GuestAddress = section->offset_within_address_space;
+    match->Value = match_data ? data : 0;
+    match->Length = (UINT32)size;
+    match->MatchOnValue = match_data ? 1 : 0;
+    match->MatchOnLength = (size > 0 && size <= 8) ? 1 : 0;
+    *valid = true;
+}
+
+static bool whpx_doorbell_same_match(const WHV_DOORBELL_MATCH_DATA *a,
+                                     const WHV_DOORBELL_MATCH_DATA *b)
+{
+    return a->Value == b->Value &&
+           a->Length == b->Length &&
+           a->MatchOnValue == b->MatchOnValue &&
+           a->MatchOnLength == b->MatchOnLength;
+}
+
+static bool whpx_doorbell_equal(const WHV_DOORBELL_MATCH_DATA *a,
+                                const WHV_DOORBELL_MATCH_DATA *b)
+{
+    return a->GuestAddress == b->GuestAddress &&
+           whpx_doorbell_same_match(a, b);
+}
+
+static void whpx_mem_ioeventfd_add(MemoryListener *listener,
+                                   MemoryRegionSection *section,
+                                   bool match_data, uint64_t data,
+                                   EventNotifier *e)
+{
+    struct whpx_state *whpx = &whpx_global;
+    WHV_DOORBELL_MATCH_DATA match;
+    bool valid = false;
+    HRESULT hr;
+
+    if (!whpx->partition || !whp_dispatch.WHvRegisterPartitionDoorbellEvent) {
+        return;
+    }
+
+    whpx_build_doorbell_match(section, match_data, data, &match, &valid);
+    if (!valid) {
+        return;
+    }
+
+    for (unsigned i = 0; i < whpx->nr_doorbells; i++) {
+        if (whpx_doorbell_equal(&whpx->doorbells[i], &match)) {
+            return;
+        }
+        /*
+         * Win10 1904x WinHvPlatform.dll keys its doorbell map without
+         * GuestAddress and FailFasts (0xc0000409) on duplicate match tuples.
+         * Keep userspace dispatch active for secondary queues.
+         */
+        if (whpx->doorbell_unique_match_bug &&
+            whpx_doorbell_same_match(&whpx->doorbells[i], &match)) {
+            return;
+        }
+    }
+
+    hr = whp_dispatch.WHvRegisterPartitionDoorbellEvent(
+        whpx->partition, &match, event_notifier_get_handle(e));
+    if (FAILED(hr)) {
+        /* Userspace memory_region_dispatch_write_eventfds remains active. */
+        return;
+    }
+
+    if (whpx->nr_doorbells == whpx->cap_doorbells) {
+        whpx->cap_doorbells = whpx->cap_doorbells ? whpx->cap_doorbells * 2 : 16;
+        whpx->doorbells = g_renew(WHV_DOORBELL_MATCH_DATA, whpx->doorbells,
+                                  whpx->cap_doorbells);
+    }
+    whpx->doorbells[whpx->nr_doorbells++] = match;
+}
+
+static void whpx_mem_ioeventfd_del(MemoryListener *listener,
+                                   MemoryRegionSection *section,
+                                   bool match_data, uint64_t data,
+                                   EventNotifier *e)
+{
+    struct whpx_state *whpx = &whpx_global;
+    WHV_DOORBELL_MATCH_DATA match;
+    bool valid = false;
+
+    if (!whpx->partition || !whp_dispatch.WHvUnregisterPartitionDoorbellEvent) {
+        return;
+    }
+
+    whpx_build_doorbell_match(section, match_data, data, &match, &valid);
+    if (!valid) {
+        return;
+    }
+
+    for (unsigned i = 0; i < whpx->nr_doorbells; i++) {
+        if (whpx_doorbell_equal(&whpx->doorbells[i], &match)) {
+            whpx->doorbells[i] = whpx->doorbells[--whpx->nr_doorbells];
+            whp_dispatch.WHvUnregisterPartitionDoorbellEvent(whpx->partition, &match);
+            return;
+        }
+    }
+}
+
 static MemoryListener whpx_memory_listener = {
     .name = "whpx",
     .begin = whpx_transaction_begin,
@@ -587,6 +770,8 @@ static MemoryListener whpx_memory_listener = {
     .region_add = whpx_region_add,
     .region_del = whpx_region_del,
     .log_sync = whpx_log_sync,
+    .eventfd_add = whpx_mem_ioeventfd_add,
+    .eventfd_del = whpx_mem_ioeventfd_del,
     .priority = MEMORY_LISTENER_PRIORITY_ACCEL,
 };
 
@@ -635,6 +820,8 @@ static bool load_whp_dispatch_fns(HMODULE *handle,
     case WINHV_PLATFORM_FNS_SUPPLEMENTAL:
         WHP_LOAD_LIB(WINHV_PLATFORM_DLL, hLib)
         LIST_WINHVPLATFORM_FUNCTIONS_SUPPLEMENTAL(WHP_LOAD_FIELD_OPTIONAL)
+        whpx_global.doorbell_unique_match_bug =
+            (GetProcAddress(hLib, "WHvCreateNotificationPort") == NULL);
         break;
     }
 

@@ -58,6 +58,11 @@ struct whpx_state {
      * offered no TSC deadline timer (whpx_tsc_deadline_refused)
      */
     bool tsc_deadline_refused;
+
+    bool doorbell_unique_match_bug;
+    WHV_DOORBELL_MATCH_DATA *doorbells;
+    unsigned nr_doorbells;
+    unsigned cap_doorbells;
 };
 
 extern struct whpx_state whpx_global;
@@ -131,6 +136,16 @@ void whpx_apic_get(APICCommonState *s);
         const WHV_MEMORY_RANGE_ENTRY *GpaRanges, UINT32 GpaRangesCount, \
         WHV_ADVISE_GPA_RANGE_CODE Advice, const VOID *AdviceBuffer, \
         UINT32 AdviceBufferSizeInBytes)) \
+  X(HRESULT, WHvRegisterPartitionDoorbellEvent, \
+        (WHV_PARTITION_HANDLE Partition, \
+        const WHV_DOORBELL_MATCH_DATA *MatchData, HANDLE EventHandle)) \
+  X(HRESULT, WHvUnregisterPartitionDoorbellEvent, \
+        (WHV_PARTITION_HANDLE Partition, \
+        const WHV_DOORBELL_MATCH_DATA *MatchData)) \
+  X(HRESULT, WHvGetVirtualProcessorCounters, \
+        (WHV_PARTITION_HANDLE Partition, UINT32 VpIndex, \
+        WHV_PROCESSOR_COUNTER_SET CounterSet, VOID *Buffer, \
+        UINT32 BufferSizeInBytes, UINT32 *BytesWritten)) \
   LIST_WINHVPLATFORM_FUNCTIONS_SUPPLEMENTAL_ARCH(X)
 
 #define WHP_DEFINE_TYPE(return_type, function_name, signature) \

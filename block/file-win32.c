@@ -414,11 +414,111 @@ static int raw_probe_direct_alignment(HANDLE hfile, const char *drive_path,
     return 0;
 }
 
+static BOOL win32_device_ioctl_sync(HANDLE hfile, DWORD code,
+                                    void *in, DWORD in_len,
+                                    void *out, DWORD out_len,
+                                    DWORD *returned, bool is_overlapped)
+{
+    DWORD dummy = 0;
+    DWORD *ret_ptr = returned ? returned : &dummy;
+
+    if (!is_overlapped) {
+        return DeviceIoControl(hfile, code, in, in_len, out, out_len,
+                               ret_ptr, NULL);
+    }
+
+    HANDLE evt = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!evt) {
+        return FALSE;
+    }
+    /*
+     * Setting bit 0 of hEvent prevents Windows from posting a completion
+     * packet to the IOCP handle used by win32-aio's waiter thread.
+     */
+    OVERLAPPED ov = {
+        .hEvent = (HANDLE)((uintptr_t)evt | 1),
+    };
+    BOOL ok = DeviceIoControl(hfile, code, in, in_len, out, out_len,
+                              ret_ptr, &ov);
+    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+        ok = GetOverlappedResult(hfile, &ov, ret_ptr, TRUE);
+    }
+    DWORD saved_err = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(evt);
+    if (!ok) {
+        SetLastError(saved_err);
+    }
+    return ok;
+}
+
+static int hdev_probe_alignment(HANDLE hfile, const char *filename,
+                                bool is_overlapped,
+                                uint32_t *req_align, uint32_t *mem_align,
+                                Error **errp)
+{
+    uint32_t logical = BDRV_SECTOR_SIZE;
+    uint32_t physical = 0;
+    uint64_t file_align = 0;
+    STORAGE_PROPERTY_QUERY query = {
+        .PropertyId = StorageAccessAlignmentProperty,
+        .QueryType = PropertyStandardQuery,
+    };
+    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR align_desc = { 0 };
+    DISK_GEOMETRY_EX dg = { 0 };
+    FILE_ALIGNMENT_INFO fai = { 0 };
+    DWORD returned = 0;
+
+    if (win32_device_ioctl_sync(hfile, IOCTL_STORAGE_QUERY_PROPERTY,
+                                &query, sizeof(query),
+                                &align_desc, sizeof(align_desc),
+                                &returned, is_overlapped) &&
+        returned >= sizeof(align_desc) &&
+        align_desc.Size >= sizeof(align_desc)) {
+        if (align_desc.BytesPerLogicalSector >= BDRV_SECTOR_SIZE &&
+            align_desc.BytesPerLogicalSector <= BDRV_MAX_ALIGNMENT &&
+            is_power_of_2(align_desc.BytesPerLogicalSector)) {
+            logical = align_desc.BytesPerLogicalSector;
+        }
+        if (align_desc.BytesPerPhysicalSector >= logical &&
+            align_desc.BytesPerPhysicalSector <= BDRV_MAX_ALIGNMENT &&
+            is_power_of_2(align_desc.BytesPerPhysicalSector)) {
+            physical = align_desc.BytesPerPhysicalSector;
+        }
+    } else if (win32_device_ioctl_sync(hfile, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                                       NULL, 0, &dg, sizeof(dg),
+                                       &returned, is_overlapped)) {
+        if (dg.Geometry.BytesPerSector >= BDRV_SECTOR_SIZE &&
+            dg.Geometry.BytesPerSector <= BDRV_MAX_ALIGNMENT &&
+            is_power_of_2(dg.Geometry.BytesPerSector)) {
+            logical = dg.Geometry.BytesPerSector;
+        }
+    }
+
+    if (GetFileInformationByHandleEx(hfile, FileAlignmentInfo,
+                                     &fai, sizeof(fai))) {
+        uint64_t a = (uint64_t)fai.AlignmentRequirement + 1;
+        if (is_power_of_2(a) && a <= BDRV_MAX_ALIGNMENT) {
+            file_align = a;
+        }
+    }
+
+    *req_align = logical;
+    *mem_align = MAX(logical, MAX(physical, MAX((uint32_t)file_align,
+                                                (uint32_t)qemu_real_host_page_size())));
+    if (*mem_align > BDRV_MAX_ALIGNMENT) {
+        *mem_align = BDRV_MAX_ALIGNMENT;
+    }
+    return 0;
+}
+
 static void raw_probe_alignment(BlockDriverState *bs, Error **errp)
 {
     BDRVRawState *s = bs->opaque;
 
     bs->bl.request_alignment = s->needs_alignment ? s->probed_req_align : 1;
+    if (s->type == FTYPE_HARDDISK || s->type == FTYPE_CD) {
+        bs->bl.has_variable_length = true;
+    }
     if (s->needs_alignment) {
         bs->bl.min_mem_alignment = s->probed_mem_align;
         bs->bl.opt_mem_alignment = MAX(s->probed_mem_align,
@@ -705,13 +805,25 @@ static int64_t coroutine_fn raw_co_getlength(BlockDriverState *bs)
             return -EIO;
         l.QuadPart = total.QuadPart;
         break;
-    case FTYPE_HARDDISK:
-        status = DeviceIoControl(s->hfile, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
-                                 NULL, 0, &dg, sizeof(dg), &count, NULL);
+    case FTYPE_HARDDISK: {
+        GET_LENGTH_INFORMATION gli = { 0 };
+        bool is_overlapped = s->aio != NULL;
+
+        if (win32_device_ioctl_sync(s->hfile, IOCTL_DISK_GET_LENGTH_INFO,
+                                    NULL, 0, &gli, sizeof(gli),
+                                    &count, is_overlapped)) {
+            l = gli.Length;
+            break;
+        }
+        status = win32_device_ioctl_sync(s->hfile, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                                         NULL, 0, &dg, sizeof(dg),
+                                         &count, is_overlapped);
         if (status != 0) {
             l = dg.DiskSize;
+            break;
         }
-        break;
+        return -EIO;
+    }
     default:
         return -EIO;
     }
@@ -806,8 +918,8 @@ static int raw_reopen_prepare(BDRVReopenState *state,
     DWORD overlapped;
     int ret;
 
-    if (s->type != FTYPE_FILE) {
-        error_setg(errp, "Can only reopen files");
+    if (s->type != FTYPE_FILE && s->type != FTYPE_HARDDISK) {
+        error_setg(errp, "Can only reopen files and harddisk devices");
         return -EINVAL;
     }
 
@@ -838,11 +950,18 @@ static int raw_reopen_prepare(BDRVReopenState *state,
         goto fail;
     }
 
-    rs->needs_alignment = state->flags & BDRV_O_NOCACHE;
+    rs->needs_alignment = (s->type == FTYPE_HARDDISK) || (state->flags & BDRV_O_NOCACHE);
     if (rs->needs_alignment) {
-        ret = raw_probe_direct_alignment(rs->hfile, state->bs->filename,
-                                          &rs->probed_req_align,
-                                          &rs->probed_mem_align, errp);
+        if (s->type == FTYPE_HARDDISK) {
+            ret = hdev_probe_alignment(rs->hfile, state->bs->filename,
+                                       s->aio != NULL,
+                                       &rs->probed_req_align,
+                                       &rs->probed_mem_align, errp);
+        } else {
+            ret = raw_probe_direct_alignment(rs->hfile, state->bs->filename,
+                                              &rs->probed_req_align,
+                                              &rs->probed_mem_align, errp);
+        }
         if (ret < 0) {
             goto fail_handle;
         }
@@ -975,8 +1094,12 @@ static int find_device_type(BlockDriverState *bs, const char *filename)
 
     if (strstart(filename, "\\\\.\\", &p) ||
         strstart(filename, "//./", &p)) {
-        if (stristart(p, "PhysicalDrive", NULL))
+        if (stristart(p, "PhysicalDrive", NULL) ||
+            stristart(p, "HarddiskVolume", NULL) ||
+            stristart(p, "Harddisk", NULL) ||
+            stristart(p, "Volume{", NULL)) {
             return FTYPE_HARDDISK;
+        }
         snprintf(s->drive_path, sizeof(s->drive_path), "%c:\\", p[0]);
         type = GetDriveType(s->drive_path);
         switch (type) {
@@ -988,6 +1111,10 @@ static int find_device_type(BlockDriverState *bs, const char *filename)
         default:
             return FTYPE_FILE;
         }
+    } else if ((strstart(filename, "\\\\?\\", &p) ||
+                strstart(filename, "//?/", &p)) &&
+               stristart(p, "Volume{", NULL)) {
+        return FTYPE_HARDDISK;
     } else {
         return FTYPE_FILE;
     }
@@ -1008,13 +1135,6 @@ static void hdev_parse_filename(const char *filename, QDict *options,
     bdrv_parse_filename_strip_prefix(filename, "host_device:", options);
 }
 
-static void hdev_refresh_limits(BlockDriverState *bs, Error **errp)
-{
-    /* XXX Does Windows support AIO on less than 512-byte alignment? */
-    bs->bl.request_alignment = 512;
-    bs->bl.has_variable_length = true;
-}
-
 static int hdev_open(BlockDriverState *bs, QDict *options, int flags,
                      Error **errp)
 {
@@ -1027,6 +1147,7 @@ static int hdev_open(BlockDriverState *bs, QDict *options, int flags,
     Error *local_err = NULL;
     const char *filename;
     bool use_aio;
+    OnOffAuto locking;
 
     QemuOpts *opts = qemu_opts_create(&raw_runtime_opts, NULL, 0,
                                       &error_abort);
@@ -1035,12 +1156,29 @@ static int hdev_open(BlockDriverState *bs, QDict *options, int flags,
         goto done;
     }
 
+    locking = qapi_enum_parse(&OnOffAuto_lookup,
+                              qemu_opt_get(opts, "locking"),
+                              ON_OFF_AUTO_AUTO, &local_err);
+    if (local_err) {
+        error_propagate(errp, local_err);
+        ret = -EINVAL;
+        goto done;
+    }
+    switch (locking) {
+    case ON_OFF_AUTO_ON:
+        error_setg(errp, "locking=on is not supported on Windows");
+        ret = -EINVAL;
+        goto done;
+    case ON_OFF_AUTO_OFF:
+    case ON_OFF_AUTO_AUTO:
+        break;
+    default:
+        g_assert_not_reached();
+    }
+
     filename = qemu_opt_get(opts, "filename");
 
     use_aio = get_aio_option(opts, flags, &local_err);
-    if (!local_err && use_aio) {
-        error_setg(&local_err, "AIO is not supported on Windows host devices");
-    }
     if (local_err) {
         error_propagate(errp, local_err);
         ret = -EINVAL;
@@ -1070,7 +1208,7 @@ static int hdev_open(BlockDriverState *bs, QDict *options, int flags,
     create_flags = OPEN_EXISTING;
 
     s->hfile = CreateFile(filename, access_flags,
-                          FILE_SHARE_READ, NULL,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                           create_flags, overlapped, NULL);
     if (s->hfile == INVALID_HANDLE_VALUE) {
         int err = GetLastError();
@@ -1084,9 +1222,53 @@ static int hdev_open(BlockDriverState *bs, QDict *options, int flags,
         goto done;
     }
 
+    s->needs_alignment = (s->type == FTYPE_HARDDISK) || (flags & BDRV_O_NOCACHE);
+    if (s->needs_alignment) {
+        if (s->type == FTYPE_HARDDISK) {
+            ret = hdev_probe_alignment(s->hfile, filename, use_aio,
+                                       &s->probed_req_align,
+                                       &s->probed_mem_align, errp);
+        } else {
+            ret = raw_probe_direct_alignment(s->hfile, filename,
+                                              &s->probed_req_align,
+                                              &s->probed_mem_align, errp);
+        }
+        if (ret < 0) {
+            goto fail_handle;
+        }
+    }
+
+    if (use_aio) {
+        s->aio = win32_aio_init();
+        if (s->aio == NULL) {
+            DWORD err = GetLastError();
+
+            error_setg_win32(errp, err, "Could not initialize AIO");
+            ret = win32_error_to_errno(err);
+            goto fail_handle;
+        }
+
+        ret = win32_aio_attach(s->aio, s->hfile);
+        if (ret < 0) {
+            error_setg_win32(errp, GetLastError(), "Could not enable AIO");
+            goto fail_handle;
+        }
+
+        win32_aio_attach_aio_context(s->aio, bdrv_get_aio_context(bs));
+    }
+
 done:
     qemu_opts_del(opts);
     return ret;
+
+fail_handle:
+    CloseHandle(s->hfile);
+    s->hfile = INVALID_HANDLE_VALUE;
+    if (s->aio) {
+        win32_aio_cleanup(s->aio);
+        s->aio = NULL;
+    }
+    goto done;
 }
 
 static BlockDriver bdrv_host_device = {
@@ -1098,7 +1280,11 @@ static BlockDriver bdrv_host_device = {
     .bdrv_probe_device      = hdev_probe_device,
     .bdrv_open              = hdev_open,
     .bdrv_close             = raw_close,
-    .bdrv_refresh_limits    = hdev_refresh_limits,
+    .bdrv_refresh_limits    = raw_probe_alignment,
+
+    .bdrv_reopen_prepare    = raw_reopen_prepare,
+    .bdrv_reopen_commit     = raw_reopen_commit,
+    .bdrv_reopen_abort      = raw_reopen_abort,
 
     .bdrv_co_preadv          = raw_co_preadv,
     .bdrv_co_pwritev         = raw_co_pwritev,

@@ -129,6 +129,9 @@ int is_windows_drive(const char *filename)
     if (strstart(filename, "\\\\.\\", NULL) ||
         strstart(filename, "//./", NULL))
         return 1;
+    if (g_ascii_strncasecmp(filename, "\\\\?\\Volume{", 11) == 0 ||
+        g_ascii_strncasecmp(filename, "//?/Volume{", 11) == 0)
+        return 1;
     return 0;
 }
 #endif
