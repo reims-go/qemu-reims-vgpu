@@ -180,7 +180,7 @@ static void decode_imm(CPUX86State *env, struct x86_decode *decode,
 {
     if (8 == decode->operand_size) {
         decode_immediate(env, decode, op, 4);
-        op->val = sign(op->val, decode->operand_size);
+        op->val = sign(op->val, 4);
     } else {
         decode_immediate(env, decode, op, decode->operand_size);
     }

@@ -875,6 +875,16 @@ static uint16_t nvme_map_addr(NvmeCtrl *n, NvmeSg *sg, hwaddr addr, size_t len)
         return NVME_INVALID_USE_OF_CMB | NVME_DNR;
     }
 
+    /* Merge physically contiguous PRP/SGL entries before checking IOV_MAX. */
+    if (sg->qsg.nsg > 0) {
+        ScatterGatherEntry *last = &sg->qsg.sg[sg->qsg.nsg - 1];
+        if (last->base + last->len == addr && len <= INT32_MAX - last->len) {
+            last->len += len;
+            sg->qsg.size += len;
+            return NVME_SUCCESS;
+        }
+    }
+
     if (sg->qsg.nsg + 1 > IOV_MAX) {
         goto max_mappings_exceeded;
     }
@@ -915,9 +925,16 @@ static uint16_t nvme_map_prp(NvmeCtrl *n, NvmeSg *sg, uint64_t prp1,
     len -= trans_len;
     if (len) {
         if (len > n->page_size) {
-            g_autofree uint64_t *prp_list = g_new(uint64_t, n->max_prp_ents);
+            uint64_t prp_list_stack[512];
+            g_autofree uint64_t *prp_list_heap = NULL;
+            uint64_t *prp_list = prp_list_stack;
             uint32_t nents, prp_trans;
             int i = 0;
+
+            if (unlikely(n->max_prp_ents > ARRAY_SIZE(prp_list_stack))) {
+                prp_list_heap = g_new(uint64_t, n->max_prp_ents);
+                prp_list = prp_list_heap;
+            }
 
             /*
              * The first PRP list entry, pointed to by PRP2 may contain offset.
@@ -9947,7 +9964,7 @@ static const Property nvme_props[] = {
     DEFINE_PROP_UINT8("vsl", NvmeCtrl, params.vsl, 7),
     DEFINE_PROP_BOOL("use-intel-id", NvmeCtrl, params.use_intel_id, false),
     DEFINE_PROP_BOOL("legacy-cmb", NvmeCtrl, params.legacy_cmb, false),
-    DEFINE_PROP_BOOL("ioeventfd", NvmeCtrl, params.ioeventfd, false),
+    DEFINE_PROP_BOOL("ioeventfd", NvmeCtrl, params.ioeventfd, true),
     DEFINE_PROP_BOOL("dbcs", NvmeCtrl, params.dbcs, true),
     DEFINE_PROP_UINT8("zoned.zasl", NvmeCtrl, params.zasl, 0),
     DEFINE_PROP_BOOL("zoned.auto_transition", NvmeCtrl,

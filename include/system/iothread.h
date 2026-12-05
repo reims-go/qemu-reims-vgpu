@@ -21,9 +21,8 @@
 
 #define TYPE_IOTHREAD "iothread"
 
-#ifdef CONFIG_POSIX
 /*
- * Benchmark results from 2016 on NVMe SSD drives show max polling times around
+ * Benchmark results on NVMe SSD drives show max polling times around
  * 16-32 microseconds yield IOPS improvements for both iodepth=1 and iodepth=32
  * workloads.
  */
@@ -31,12 +30,6 @@
 #define IOTHREAD_POLL_GROW_DEFAULT 2ULL
 #define IOTHREAD_POLL_SHRINK_DEFAULT 2ULL
 #define IOTHREAD_POLL_WEIGHT_DEFAULT 3ULL
-#else
-#define IOTHREAD_POLL_MAX_NS_DEFAULT 0ULL
-#define IOTHREAD_POLL_GROW_DEFAULT 0ULL
-#define IOTHREAD_POLL_SHRINK_DEFAULT 0ULL
-#define IOTHREAD_POLL_WEIGHT_DEFAULT 0ULL
-#endif
 
 struct IOThread {
     EventLoopBase parent_obj;

@@ -40,15 +40,20 @@ enum {
     WIN32_AIO_KEY_STOP,
 };
 
-#define WIN32_AIO_BOUNCE_MAX_CACHED 16
+#define WIN32_AIO_BOUNCE_MAX_CACHED 64
 
 static const struct {
     size_t size;
     unsigned int capacity;
 } bounce_buckets[] = {
-    { 64 * KiB, WIN32_AIO_BOUNCE_MAX_CACHED },
-    { 256 * KiB, 8 },
-    { MiB, 8 },
+    { 4 * KiB, 64 },
+    { 16 * KiB, 32 },
+    { 64 * KiB, 32 },
+    { 128 * KiB, 32 },
+    { 256 * KiB, 24 },
+    { 512 * KiB, 24 },
+    { 1 * MiB, 12 },
+    { 2 * MiB, 8 },
 };
 
 typedef struct Win32AioBounceBucket {
@@ -61,6 +66,7 @@ struct QEMUWin32AIOState {
     QemuThread waiter_thread;
     AioContext *aio_ctx;
     bool skip_iocp_on_success;
+    bool sg_disabled;
     QemuMutex pool_lock;
     size_t pool_align;
     Win32AioBounceBucket pool[ARRAY_SIZE(bounce_buckets)];
@@ -68,6 +74,7 @@ struct QEMUWin32AIOState {
 
 typedef struct Win32AioCoReq {
     OVERLAPPED ov;
+    HANDLE hfile;
     Coroutine *co;
     AioContext *req_ctx;
     DWORD win32_err;
@@ -146,36 +153,125 @@ static void win32_aio_bounce_free(QEMUWin32AIOState *aio, void *buf, int bucket)
 static void *win32_aio_waiter(void *opaque)
 {
     QEMUWin32AIOState *s = opaque;
+    OVERLAPPED_ENTRY entries[64];
 
     for (;;) {
-        DWORD count = 0;
-        ULONG_PTR key;
-        OVERLAPPED *ov;
-        Win32AioCoReq *req;
-        AioContext *ctx;
-        Coroutine *co;
-        BOOL ok = GetQueuedCompletionStatus(s->hIOCP, &count, &key, &ov,
-                                            INFINITE);
-        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
-
-        if (!ov) {
-            if (!ok) {
-                error_report("GetQueuedCompletionStatus failed: %lu", err);
-                abort();
-            }
-            assert(key == WIN32_AIO_KEY_STOP);
-            break;
+        ULONG removed = 0;
+        bool saw_stop = false;
+        BOOL ok = GetQueuedCompletionStatusEx(s->hIOCP, entries,
+                                              ARRAY_SIZE(entries),
+                                              &removed, INFINITE, FALSE);
+        if (!ok) {
+            DWORD err = GetLastError();
+            error_report("GetQueuedCompletionStatusEx failed: %lu", err);
+            abort();
         }
 
-        assert(key == WIN32_AIO_KEY_IO);
-        req = container_of(ov, Win32AioCoReq, ov);
-        ctx = req->req_ctx;
-        co = req->co;
-        req->win32_err = err;
-        req->transferred = err == ERROR_HANDLE_EOF ? 0 : count;
-        aio_co_schedule(ctx, co);
+        for (ULONG i = 0; i < removed; i++) {
+            OVERLAPPED *ov = entries[i].lpOverlapped;
+            ULONG_PTR key = entries[i].lpCompletionKey;
+            Win32AioCoReq *req;
+            DWORD count = 0;
+            DWORD err = ERROR_SUCCESS;
+
+            if (!ov) {
+                assert(key == WIN32_AIO_KEY_STOP);
+                saw_stop = true;
+                continue;
+            }
+
+            assert(key == WIN32_AIO_KEY_IO);
+            req = container_of(ov, Win32AioCoReq, ov);
+            if (ov->Internal == 0) {
+                count = (DWORD)ov->InternalHigh;
+            } else if (!GetOverlappedResult(req->hfile, ov, &count, FALSE)) {
+                err = GetLastError();
+            }
+            req->win32_err = err;
+            req->transferred = err == ERROR_HANDLE_EOF ? 0 : count;
+            aio_co_schedule(req->req_ctx, req->co);
+        }
+
+        if (saw_stop) {
+            break;
+        }
     }
     return NULL;
+}
+
+static void *win32_aio_qiov_contiguous_base(const QEMUIOVector *qiov)
+{
+    uint8_t *first = NULL;
+    uint8_t *expected = NULL;
+
+    for (int i = 0; i < qiov->niov; i++) {
+        size_t len = qiov->iov[i].iov_len;
+        uint8_t *base = qiov->iov[i].iov_base;
+
+        if (len == 0) {
+            continue;
+        }
+        if (!first) {
+            first = base;
+        } else if (base != expected) {
+            return NULL;
+        }
+        expected = base + len;
+    }
+    return first;
+}
+
+static bool win32_aio_build_sg_list(const QEMUIOVector *qiov, uint64_t bytes,
+                                    size_t page_size,
+                                    FILE_SEGMENT_ELEMENT *stack_segs,
+                                    size_t stack_cap,
+                                    FILE_SEGMENT_ELEMENT **segs_out,
+                                    bool *heap_alloc_out)
+{
+    size_t npages;
+    size_t seg_idx = 0;
+    FILE_SEGMENT_ELEMENT *segs;
+
+    if (page_size != 4096 || bytes == 0 || (bytes & 4095) != 0) {
+        return false;
+    }
+
+    for (int i = 0; i < qiov->niov; i++) {
+        size_t len = qiov->iov[i].iov_len;
+        uintptr_t base = (uintptr_t)qiov->iov[i].iov_base;
+
+        if (len == 0) {
+            continue;
+        }
+        if ((base & 4095) != 0 || (len & 4095) != 0) {
+            return false;
+        }
+    }
+
+    npages = (size_t)(bytes / 4096);
+    if (npages + 1 <= stack_cap) {
+        segs = stack_segs;
+        *heap_alloc_out = false;
+    } else {
+        segs = g_try_new(FILE_SEGMENT_ELEMENT, npages + 1);
+        if (!segs) {
+            return false;
+        }
+        *heap_alloc_out = true;
+    }
+
+    for (int i = 0; i < qiov->niov; i++) {
+        size_t len = qiov->iov[i].iov_len;
+        uint8_t *base = qiov->iov[i].iov_base;
+
+        for (size_t off = 0; off < len; off += 4096) {
+            segs[seg_idx++].Alignment = (ULONGLONG)(uintptr_t)(base + off);
+        }
+    }
+    assert(seg_idx == npages);
+    segs[npages].Alignment = 0;
+    *segs_out = segs;
+    return true;
 }
 
 int coroutine_fn win32_aio_co_submit(BlockDriverState *bs,
@@ -185,10 +281,14 @@ int coroutine_fn win32_aio_co_submit(BlockDriverState *bs,
     Win32AioCoReq req;
     void *bounce_buf = NULL;
     int bucket = -1;
-    void *buf;
+    void *contiguous_buf;
+    void *buf = NULL;
+    FILE_SEGMENT_ELEMENT stack_segs[65];
+    FILE_SEGMENT_ELEMENT *sg_segs = NULL;
+    bool sg_heap = false;
     BOOL ok;
     DWORD sync_transferred = 0;
-    DWORD transferred;
+    DWORD transferred = 0;
     DWORD win32_err;
     int ret = 0;
     bool direct = bs->open_flags & BDRV_O_NOCACHE;
@@ -207,9 +307,19 @@ int coroutine_fn win32_aio_co_submit(BlockDriverState *bs,
         return -EINVAL;
     }
 
-    if (qiov->niov > 1 ||
-        (direct && !QEMU_PTR_IS_ALIGNED(qiov->iov[0].iov_base,
-                                       bdrv_min_mem_align(bs)))) {
+    contiguous_buf = win32_aio_qiov_contiguous_base(qiov);
+    if (contiguous_buf &&
+        (!direct || QEMU_PTR_IS_ALIGNED(contiguous_buf, bdrv_min_mem_align(bs)))) {
+        buf = contiguous_buf;
+    } else if (!qatomic_read(&aio->sg_disabled) &&
+               direct &&
+               bytes <= 2 * MiB &&
+               bdrv_min_mem_align(bs) <= 4096 &&
+               win32_aio_build_sg_list(qiov, bytes, aio->pool_align,
+                                       stack_segs, ARRAY_SIZE(stack_segs),
+                                       &sg_segs, &sg_heap)) {
+        /* Zero-copy scatter/gather directly across guest 4 KiB pages. */
+    } else {
         bounce_buf = win32_aio_bounce_alloc(aio, bs, bytes, &bucket);
         if (!bounce_buf) {
             return -ENOMEM;
@@ -217,8 +327,54 @@ int coroutine_fn win32_aio_co_submit(BlockDriverState *bs,
         if (!is_read) {
             iov_to_buf(qiov->iov, qiov->niov, 0, bounce_buf, bytes);
         }
+        buf = bounce_buf;
     }
-    buf = bounce_buf ? bounce_buf : qiov->iov[0].iov_base;
+
+    if (sg_segs) {
+        req = (Win32AioCoReq) {
+            .ov = {
+                .Offset = (DWORD)offset,
+                .OffsetHigh = (DWORD)(offset >> 32),
+                .hEvent = NULL,
+            },
+            .hfile = hfile,
+            .co = qemu_coroutine_self(),
+            .req_ctx = qemu_get_current_aio_context(),
+        };
+        if (is_read) {
+            ok = ReadFileScatter(hfile, sg_segs, (DWORD)bytes, NULL, &req.ov);
+        } else {
+            ok = WriteFileGather(hfile, sg_segs, (DWORD)bytes, NULL, &req.ov);
+        }
+        win32_err = ok ? ERROR_SUCCESS : GetLastError();
+        if (!ok && (win32_err == ERROR_INVALID_PARAMETER ||
+                    win32_err == ERROR_INVALID_FUNCTION ||
+                    win32_err == ERROR_NOT_SUPPORTED)) {
+            qatomic_set(&aio->sg_disabled, true);
+            if (sg_heap) {
+                g_free(sg_segs);
+            }
+            sg_segs = NULL;
+            sg_heap = false;
+            bounce_buf = win32_aio_bounce_alloc(aio, bs, bytes, &bucket);
+            if (!bounce_buf) {
+                return -ENOMEM;
+            }
+            if (!is_read) {
+                iov_to_buf(qiov->iov, qiov->niov, 0, bounce_buf, bytes);
+            }
+            buf = bounce_buf;
+        } else if (win32_err == ERROR_IO_PENDING ||
+                   (ok && !aio->skip_iocp_on_success)) {
+            qemu_coroutine_yield();
+            win32_err = req.win32_err;
+            transferred = req.transferred;
+            goto complete;
+        } else {
+            transferred = ok ? (DWORD)req.ov.InternalHigh : 0;
+            goto complete;
+        }
+    }
 
     /* The waiter can queue the coroutine before the system call returns. */
     req = (Win32AioCoReq) {
@@ -227,6 +383,7 @@ int coroutine_fn win32_aio_co_submit(BlockDriverState *bs,
             .OffsetHigh = (DWORD)(offset >> 32),
             .hEvent = NULL,
         },
+        .hfile = hfile,
         .co = qemu_coroutine_self(),
         .req_ctx = qemu_get_current_aio_context(),
     };
@@ -248,6 +405,10 @@ int coroutine_fn win32_aio_co_submit(BlockDriverState *bs,
         transferred = ok ? sync_transferred : 0;
     }
 
+complete:
+    if (sg_heap) {
+        g_free(sg_segs);
+    }
     if (win32_err != ERROR_SUCCESS &&
         !(is_read && win32_err == ERROR_HANDLE_EOF)) {
         ret = win32_error_to_errno(win32_err);
