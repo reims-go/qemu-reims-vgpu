@@ -27,6 +27,7 @@
 #include "block/block_int.h"
 #include "qemu/aio.h"
 #include "qemu/aio-wait.h"
+#include "qemu/coroutine.h"
 #include "block/raw-aio.h"
 #include "qemu/defer-call.h"
 #include "qemu/error-report.h"
@@ -551,6 +552,24 @@ static int win32_error_to_errno(DWORD err)
     }
 }
 
+/*
+ * ReadFile and WriteFile on an overlapped handle may refuse a request "whenever
+ * there are too many outstanding asynchronous I/O requests"
+ * (ERROR_INVALID_USER_BUFFER, ERROR_NOT_ENOUGH_MEMORY), and when "the calling
+ * process's buffer could not be page-locked" (ERROR_NOT_ENOUGH_QUOTA), as
+ * their Remarks say. Such a refusal is a shortage of the moment, and the
+ * request never started: it is submitted again after a wait, doubling from
+ * 1 ms to at most 100 ms, until WIN32_AIO_RETRY_NS have passed, and only then
+ * fails.
+ */
+#define WIN32_AIO_RETRY_NS (10 * NANOSECONDS_PER_SECOND)
+
+static bool win32_aio_refused_for_now(DWORD err)
+{
+    return err == ERROR_INVALID_USER_BUFFER || err == ERROR_NOT_ENOUGH_MEMORY ||
+           err == ERROR_NOT_ENOUGH_QUOTA;
+}
+
 static void *win32_aio_bounce_alloc(QEMUWin32AIOState *aio,
                                     BlockDriverState *bs, size_t bytes,
                                     int *bucket_out)
@@ -730,21 +749,41 @@ static void coroutine_fn win32_aio_iocp_submit(QEMUWin32AIOState *aio,
     DWORD sync_transferred = 0;
     BOOL ok;
     DWORD err;
+    int64_t wait_ns = SCALE_MS, waited_ns = 0;
 
-    /* The waiter can queue the coroutine before the system call returns. */
-    req->ov.Offset = (DWORD)offset;
-    req->ov.OffsetHigh = (DWORD)(offset >> 32);
-    req->req_ctx = qemu_get_current_aio_context();
-    if (is_read) {
-        ok = ReadFile(req->hfile, buf, bytes,
-                      aio->skip_iocp_on_success ? &sync_transferred : NULL,
-                      &req->ov);
-    } else {
-        ok = WriteFile(req->hfile, buf, bytes,
-                       aio->skip_iocp_on_success ? &sync_transferred : NULL,
-                       &req->ov);
+    for (;;) {
+        /* The waiter can queue the coroutine before the system call returns. */
+        req->ov = (OVERLAPPED) {
+            .Offset = (DWORD)offset,
+            .OffsetHigh = (DWORD)(offset >> 32),
+            .hEvent = NULL,
+        };
+        req->req_ctx = qemu_get_current_aio_context();
+        if (is_read) {
+            ok = ReadFile(req->hfile, buf, bytes,
+                          aio->skip_iocp_on_success ? &sync_transferred : NULL,
+                          &req->ov);
+        } else {
+            ok = WriteFile(req->hfile, buf, bytes,
+                           aio->skip_iocp_on_success ? &sync_transferred : NULL,
+                           &req->ov);
+        }
+        err = ok ? ERROR_SUCCESS : GetLastError();
+        if (!win32_aio_refused_for_now(err) ||
+            waited_ns >= WIN32_AIO_RETRY_NS) {
+            break;
+        }
+        qemu_co_sleep_ns(QEMU_CLOCK_REALTIME, wait_ns);
+        waited_ns += wait_ns;
+        wait_ns = MIN(wait_ns * 2, 100 * SCALE_MS);
     }
-    err = ok ? ERROR_SUCCESS : GetLastError();
+    if (win32_aio_refused_for_now(err)) {
+        error_report_once("win32-aio: Windows still refused a %s of %lu"
+                          " bytes after %" PRId64 " ms (Win32 error %lu); it "
+                          "fails", is_read ? "read" : "write",
+                          (unsigned long)bytes,
+                          waited_ns / SCALE_MS, (unsigned long)err);
+    }
     if (err == ERROR_IO_PENDING || (ok && !aio->skip_iocp_on_success)) {
         qemu_coroutine_yield();
     } else {

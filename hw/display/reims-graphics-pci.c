@@ -234,6 +234,15 @@ struct ReimsGraphicsPCIState {
     MemoryRegion registers; /* in BAR 0, below the MSI-X table */
     MemoryRegion region;    /* BAR 2 */
     MemoryRegion doorbells; /* BAR 4: the doorbell pages */
+    /*
+     * BAR 5, where the displays have a connected state: a container of the
+     * scanouts' size, and the scanouts' memory in it, mapped only while the
+     * library has them open (reims_graphics_scanouts_follow).
+     */
+    MemoryRegion scanouts_bar;
+    MemoryRegion scanouts;
+    bool scanouts_made;  /* set at realize: BAR 5 is registered */
+    bool scanouts_on;    /* atomic, set under the BQL: the memory is mapped */
     EventNotifier doorbell;
     bool doorbell_made;  /* the notifier is initialised */
     bool doorbell_added; /* the notifier is BAR 0's ioeventfd */
@@ -265,6 +274,12 @@ struct ReimsGraphicsPCIState {
      */
     char *resolution;
     uint32_t displays; /* the property: 1 to RVG_GRAPHICS_DISPLAYS_MAX */
+    /*
+     * The `connected` property: display i is plugged in where bit i is set;
+     * 0 for no connected state. BQL protected; after realize it changes only
+     * on a device made with one (reims_graphics_connected_set).
+     */
+    uint32_t connected;
 
     /* Mutable state (BQL protected) */
     uint32_t input_buttons; /* RVG_WINDOW_BUTTON_* bits the guest was sent */
@@ -302,7 +317,6 @@ struct ReimsGraphicsPCIState {
 };
 
 QEMU_BUILD_BUG_ON(RVG_GRAPHICS_MSIX_VECTORS != 1);
-
 
 /* ------ Interrupts ------ */
 
@@ -1057,12 +1071,45 @@ static uint64_t reims_graphics_pci_read(void *opaque, hwaddr offset,
     return rvg_graphics_device_mmio_read(s->device, offset);
 }
 
+/*
+ * Maps BAR 5's memory while the library has the scanouts open, and unmaps it
+ * once they close: open from the guest's take of DISPLAY_CONNECT, closed by its
+ * write without the bit and by a reset. Called after each register write and
+ * at the reset. The library never gives the memory back while the device
+ * lives, so a vCPU that reaches it between a close and the unmap reads memory
+ * still the device's.
+ */
+static void reims_graphics_scanouts_follow(ReimsGraphicsPCIState *s)
+{
+    bool open = rvg_graphics_device_scanouts_open(s->device) != 0;
+
+    if (open == qatomic_read(&s->scanouts_on)) {
+        return;
+    }
+    /*
+     * The register writes run without the BQL (lockless MMIO), and a change
+     * of the memory map needs it: taken on this rare path alone (a take, a
+     * write without the bit, a reset), so the mapping is in place before the
+     * guest's write that took the bit retires. Read again under it, for the
+     * last of two writes racing here to set what the library answers now.
+     */
+    BQL_LOCK_GUARD();
+    open = rvg_graphics_device_scanouts_open(s->device) != 0;
+    if (open != s->scanouts_on) {
+        memory_region_set_enabled(&s->scanouts, open);
+        qatomic_set(&s->scanouts_on, open);
+    }
+}
+
 static void reims_graphics_pci_write(void *opaque, hwaddr offset,
                                      uint64_t value, unsigned size)
 {
     ReimsGraphicsPCIState *s = opaque;
 
     rvg_graphics_device_mmio_write_taking(s->device, offset, value);
+    if (s->scanouts_made) {
+        reims_graphics_scanouts_follow(s);
+    }
 }
 
 static const MemoryRegionOps reims_graphics_pci_ops = {
@@ -1846,6 +1893,99 @@ static void reims_graphics_pool_reserve(ReimsGraphicsPCIState *s)
 #endif
 }
 
+/*
+ * The `connected` property's get: which displays are plugged in, display i
+ * where bit i is set; 0 for a device without a connected state.
+ */
+static void reims_graphics_connected_get(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+
+    visit_type_uint32(v, name, &s->connected, errp);
+}
+
+/*
+ * The `display-changes` property's get: whether the guest has taken the
+ * wire's DISPLAY_CONNECT, so a display plugged in reaches it
+ * (rvg_graphics_device_scanouts_open): false before its driver starts, with a
+ * driver that does not take it, and on a device without a connected state.
+ * reims-ctl's `displays` reads it before a plug.
+ */
+static void reims_graphics_display_changes_get(Object *obj, Visitor *v,
+                                               const char *name, void *opaque,
+                                               Error **errp)
+{
+    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+    bool taken = s->device && s->connected &&
+                 rvg_graphics_device_scanouts_open(s->device) != 0;
+
+    visit_type_bool(v, name, &taken, errp);
+}
+
+/*
+ * The `connected` property's set. Before realize it gives the device a
+ * connected state, a window opening only for a display plugged in (an x86-64
+ * guest, two displays or more, display 0 always in). After it, on a device
+ * made with one, it plugs each display whose bit changed in or out
+ * (rvg_graphics_device_set_display_connected), which tells the guest and opens
+ * or closes the display's window: reims-ctl's `displays` sets it over QMP. A
+ * set that plugs a display in while the guest has not taken display changes
+ * (`display-changes`) changes nothing: the guest would not see the display.
+ */
+static void reims_graphics_connected_set(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+    uint32_t value;
+    uint32_t i;
+    RvgStatus status;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (!DEVICE(obj)->realized) {
+        s->connected = value;
+        return;
+    }
+    if (!s->device || !s->connected) {
+        error_setg(errp, "%s: the device was made without a connected state "
+                   "(its `connected` property)", TYPE_REIMS_GRAPHICS_PCI);
+        return;
+    }
+    if (!(value & 1) || (value >> s->displays) != 0) {
+        error_setg(errp, "%s: connected must hold display 0 and none past "
+                   "display %" PRIu32 ", not 0x%" PRIx32,
+                   TYPE_REIMS_GRAPHICS_PCI, s->displays - 1, value);
+        return;
+    }
+    if ((value & ~s->connected) &&
+        !rvg_graphics_device_scanouts_open(s->device)) {
+        error_setg(errp, "%s: no display plugged in: the guest has not taken "
+                   "display changes (display-changes is false): its driver "
+                   "has not started, or does not take them",
+                   TYPE_REIMS_GRAPHICS_PCI);
+        return;
+    }
+    for (i = 1; i < s->displays; i++) {
+        uint32_t bit = 1u << i;
+
+        if ((value ^ s->connected) & bit) {
+            status = rvg_graphics_device_set_display_connected(
+                s->device, i, (value & bit) != 0);
+            if (status != RVG_OK) {
+                error_setg(errp, "%s: rvg_graphics_device_set_display_connected"
+                           ": %s", TYPE_REIMS_GRAPHICS_PCI,
+                           rvg_status_message(status));
+                return;
+            }
+            s->connected ^= bit;
+        }
+    }
+}
+
 /* The x-pool-grow property: asks the library for that many more bytes. */
 static void reims_graphics_pool_grow_set(Object *obj, Visitor *v,
                                          const char *name, void *opaque,
@@ -1889,6 +2029,39 @@ static void reims_graphics_write_counts_set(Object *obj, Visitor *v,
     }
     if (value) {
         rvg_write_counts();
+    }
+}
+
+/*
+ * The x-stop-request property: a set to true asks the guest to shut down
+ * (rvg_graphics_device_request_stop), where the guest's driver took the
+ * wire's STOP_REQUEST, which the x86-64 kext does; the set fails where it did
+ * not (the option ROM, an older kext, the arm64e kext), so its caller knows
+ * the guest was not asked. reims-ctl's stop sets it beside the power button,
+ * a third of its timeout in. It runs under the BQL and waits for nothing;
+ * false does nothing.
+ */
+static void reims_graphics_stop_request_set(Object *obj, Visitor *v,
+                                            const char *name, void *opaque,
+                                            Error **errp)
+{
+    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+    bool value;
+
+    if (!visit_type_bool(v, name, &value, errp)) {
+        return;
+    }
+    if (!value) {
+        return;
+    }
+    if (!s->device) {
+        error_setg(errp, "%s: the device is not realized",
+                   TYPE_REIMS_GRAPHICS_PCI);
+        return;
+    }
+    if (!rvg_graphics_device_request_stop(s->device)) {
+        error_setg(errp, "%s: the guest's driver takes no stop request",
+                   TYPE_REIMS_GRAPHICS_PCI);
     }
 }
 
@@ -2405,6 +2578,9 @@ static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
         return;
     }
     memory_region_set_enabled(&s->region, false);
+    if (s->scanouts_made) {
+        memory_region_set_enabled(&s->scanouts, false);
+    }
     reims_graphics_pci_teardown(s, true);
 }
 
@@ -2512,6 +2688,9 @@ static void reims_graphics_pci_cleanup(Notifier *notifier, void *data)
 
         /* BAR 2 leaves the guest's address space first, as at a stop. */
         memory_region_set_enabled(&s->region, false);
+        if (s->scanouts_made) {
+            memory_region_set_enabled(&s->scanouts, false);
+        }
         reims_graphics_pci_teardown(s, true);
     }
     g_slist_free(left);
@@ -2572,7 +2751,6 @@ static bool reims_graphics_linux_floor(Error **errp)
     return true;
 }
 
-
 static int reims_graphics_pci_mig_notify(NotifierWithReturn *notify,
                                          MigrationEvent *e, Error **errp)
 {
@@ -2585,7 +2763,21 @@ static int reims_graphics_pci_mig_notify(NotifierWithReturn *notify,
     switch (e->type) {
     case MIG_EVENT_SETUP:
         if (!s->mig_quiesced) {
-            RvgStatus status = rvg_graphics_device_quiesce(s->device);
+            /*
+             * A save the library would refuse is refused here, before the
+             * quiesce stops the device for the whole migration and before any
+             * RAM is sent: a setup notifier's error fails the migration at
+             * once, and the guest runs on with its device. The device's save
+             * asks every refusal again.
+             */
+            RvgStatus status = rvg_graphics_device_snapshot_check(s->device);
+            if (status != RVG_OK) {
+                error_setg(errp, "%s: the device cannot be saved now: %s (the "
+                           "library's \"snapshot refused\" line says why)",
+                           TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
+                return -1;
+            }
+            status = rvg_graphics_device_quiesce(s->device);
             if (status != RVG_OK) {
                 error_setg(errp, "%s: rvg_graphics_device_quiesce failed: %s",
                            TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
@@ -2819,6 +3011,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         }
     }
     config.display_count = s->displays;
+    /* Which displays are plugged in, where they have a connected state. */
+    config.connected_displays = s->connected;
     if (window) {
         config.window = &window_configs[0];
         config.display_windows = s->displays > 1 ? display_windows : NULL;
@@ -2832,8 +3026,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         config.headless_modes = size_count > 1 ? sizes : NULL;
     }
     reims_graphics_pci_check_low_ram();
-
-
 
     /*
      * The guest's RAM, through which the GPU uses an IOSurface's own pages in
@@ -2973,6 +3165,28 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
                      PCI_BASE_ADDRESS_MEM_PREFETCH, &s->region);
 
     /*
+     * BAR 5, the scanouts of displays 1 and up, where the displays have a
+     * connected state: 32-bit and prefetchable, whole from realize so the
+     * firmware sizes it, its memory mapped only while the guest's driver has
+     * taken DISPLAY_CONNECT (reims_graphics_scanouts_follow). A guest that never
+     * takes it never has memory there: on WHPX a vCPU's write to a page the
+     * library has not committed yet would exit to QEMU as no memory.
+     */
+    base = rvg_graphics_device_scanouts(s->device, &size);
+    if (base) {
+        memory_region_init(&s->scanouts_bar, OBJECT(dev),
+                           "reims-graphics-pci.scanouts-bar", size);
+        memory_region_init_ram_ptr(&s->scanouts, OBJECT(dev),
+                                   "reims-graphics-pci.scanouts", size, base);
+        memory_region_set_enabled(&s->scanouts, false);
+        memory_region_add_subregion(&s->scanouts_bar, 0, &s->scanouts);
+        pci_register_bar(dev, RVG_GRAPHICS_PCI_BAR_SCANOUTS,
+                         PCI_BASE_ADDRESS_SPACE_MEMORY |
+                         PCI_BASE_ADDRESS_MEM_PREFETCH, &s->scanouts_bar);
+        s->scanouts_made = true;
+    }
+
+    /*
      * Each display's console: the source of its window's input, head i of
      * QEMU's UI, and what the display shows, which its reads run in the pool
      * for.
@@ -3014,6 +3228,9 @@ static void reims_graphics_pci_reset(Object *obj, ResetType type)
     }
     if (s->device) {
         rvg_graphics_device_reset(s->device);
+        if (s->scanouts_made) {
+            reims_graphics_scanouts_follow(s);
+        }
     }
 }
 
@@ -3061,12 +3278,22 @@ static void reims_graphics_pci_class_init(ObjectClass *klass, const void *data)
     dc->hotpluggable = false;
     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
     device_class_set_props(dc, reims_graphics_pci_properties);
+    object_class_property_add(klass, "connected", "uint32",
+                              &uint32_type_info, reims_graphics_connected_get,
+                              reims_graphics_connected_set, NULL, NULL);
+    object_class_property_add(klass, "display-changes", "bool",
+                              &bool_type_info,
+                              reims_graphics_display_changes_get, NULL, NULL,
+                              NULL);
     object_class_property_add(klass, "x-pool-grow", "uint64",
                               &uint64_type_info, NULL,
                               reims_graphics_pool_grow_set, NULL, NULL);
     object_class_property_add(klass, "x-write-counts", "bool",
                               &bool_type_info, NULL,
                               reims_graphics_write_counts_set, NULL, NULL);
+    object_class_property_add(klass, "x-stop-request", "bool",
+                              &bool_type_info, NULL,
+                              reims_graphics_stop_request_set, NULL, NULL);
 
     pci->vendor_id = RVG_GRAPHICS_PCI_VENDOR_ID;
     pci->device_id = RVG_GRAPHICS_PCI_DEVICE_ID;

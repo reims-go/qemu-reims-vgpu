@@ -27,6 +27,7 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include "system/runstate.h"
+#include "qemu/error-report.h"
 
 static BOOL WINAPI qemu_ctrl_handler(DWORD type)
 {
@@ -47,12 +48,67 @@ static void os_undo_timer_resolution(void)
     timeEndPeriod(mm_tc.wPeriodMin);
 }
 
+static void win32_disable_power_throttling(void)
+{
+    typedef struct {
+        ULONG Version;
+        ULONG ControlMask;
+        ULONG StateMask;
+    } QEMU_PROCESS_POWER_THROTTLING_STATE;
+    typedef BOOL WINAPI SetProcessInformationFn(HANDLE, INT, LPVOID, DWORD);
+    const INT process_power_throttling = 4;
+    const ULONG current_version = 1;
+    const ULONG execution_speed = 0x1;
+    const ULONG ignore_timer_res = 0x4;
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    SetProcessInformationFn *set_info;
+    HANDLE proc = GetCurrentProcess();
+    QEMU_PROCESS_POWER_THROTTLING_STATE state;
+    DWORD err;
+
+    if (!kernel32) {
+        return;
+    }
+    set_info = (SetProcessInformationFn *)(void *)
+        GetProcAddress(kernel32, "SetProcessInformation");
+    if (!set_info) {
+        return;
+    }
+
+    /*
+     * Both flags in one call: each call replaces the process's ControlMask,
+     * so a second call with IGNORE_TIMER_RESOLUTION alone would drop
+     * EXECUTION_SPEED again. Windows 10 (1709 and later) knows only
+     * EXECUTION_SPEED and refuses the pair with ERROR_INVALID_PARAMETER;
+     * there the call is made again with EXECUTION_SPEED alone.
+     */
+    state.Version = current_version;
+    state.ControlMask = execution_speed | ignore_timer_res;
+    state.StateMask = 0;
+    if (set_info(proc, process_power_throttling, &state, sizeof(state))) {
+        return;
+    }
+    err = GetLastError();
+    state.ControlMask = execution_speed;
+    state.StateMask = 0;
+    if (set_info(proc, process_power_throttling, &state, sizeof(state))) {
+        warn_report("Windows refused to exempt QEMU from timer-resolution "
+                    "throttling (error %lu); it is exempt from execution-speed "
+                    "throttling alone", (unsigned long)err);
+    } else {
+        warn_report("Windows refused to exempt QEMU from power throttling "
+                    "(error %lu, then %lu)", (unsigned long)err,
+                    (unsigned long)GetLastError());
+    }
+}
+
 void os_setup_early_signal_handling(void)
 {
     SetConsoleCtrlHandler(qemu_ctrl_handler, TRUE);
     timeGetDevCaps(&mm_tc, sizeof(mm_tc));
     timeBeginPeriod(mm_tc.wPeriodMin);
     atexit(os_undo_timer_resolution);
+    win32_disable_power_throttling();
 }
 
 void os_set_line_buffering(void)

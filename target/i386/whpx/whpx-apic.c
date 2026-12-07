@@ -220,7 +220,8 @@ static void whpx_apic_put(CPUState *cs, run_on_cpu_data data)
         whp_dispatch.WHvGetVirtualProcessorInterruptControllerState2(
             whpx_global.partition, cs->cpu_index, &cur, sizeof(cur), NULL);
         fprintf(stderr,
-            "WHvSetVirtualProcessorInterruptControllerState2 failed: %08lx cpu=%d apicbase=0x%llx\n",
+            "WHvSetVirtualProcessorInterruptControllerState2 failed: %08lx "
+            "cpu=%d apicbase=0x%llx\n",
             hr, cs->cpu_index, (unsigned long long)s->apicbase);
         for (int idx = 0; idx < 256; idx++) {
             if (kapic.fields[idx].data || cur.fields[idx].data) {

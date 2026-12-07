@@ -431,7 +431,7 @@ static ssize_t qio_channel_file_pwritev(QIOChannel *ioc,
 {
     return qio_channel_file_prw_win32(ioc, iov, niov, offset, true, errp);
 }
-#endif /* CONFIG_PREADV */
+#endif /* CONFIG_PREADV || WIN32 */
 
 static int qio_channel_file_set_blocking(QIOChannel *ioc,
                                          bool enabled,

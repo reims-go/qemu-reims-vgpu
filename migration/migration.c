@@ -2186,19 +2186,22 @@ void qmp_migrate(const char *uri, bool has_channels,
         }
         if (runstate_is_running()) {
             error_setg(errp,
-                       "WHPX: live migration is not supported while the VM is running; stop the VM first");
+                       "WHPX: live migration is not supported while the VM is "
+                       "running; stop the VM first");
             return;
         }
         if (main_ch->addr->transport != MIGRATION_ADDRESS_TYPE_FILE) {
             error_setg(errp,
-                       "WHPX: only stopped-VM file suspend (file: URI) is supported");
+                       "WHPX: only stopped-VM file suspend (file: URI) is "
+                       "supported");
             return;
         }
         if (migrate_postcopy() || migrate_background_snapshot() ||
             migrate_colo() || migrate_dirty_bitmaps() ||
             migrate_return_path()) {
             error_setg(errp,
-                       "WHPX: unsupported migration capability for stopped-VM file suspend");
+                       "WHPX: unsupported migration capability for stopped-VM "
+                       "file suspend");
             return;
         }
     }
