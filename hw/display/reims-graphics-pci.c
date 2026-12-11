@@ -34,9 +34,12 @@
  *    private anonymous memory, on Windows a view of a section of the
  *    library's) that the guest maps write-back: the control
  *    rings below RVG_GRAPHICS_ALLOCATIONS_OFFSET, the guest's allocations
- *    from there. It is one RAM region over the mapping, with no dirty log:
- *    the library's window shows the guest's scanout again at each of the
- *    display's refreshes while it shows no presented surface.
+ *    from there. It is one RAM region over the mapping. While a display's
+ *    window shows the guest's scanout, the library asks at each of the
+ *    display's refreshes whether the guest wrote it (scanout_written), and
+ *    the device keeps DIRTY_MEMORY_VGA logging on the scanout's BAR for that
+ *    watch alone, so an accelerated desktop, which shows presented surfaces,
+ *    logs nothing ("The scanouts' watch", below).
  *  - The guest's Shared pool: guest physical addresses with no RAM under
  *    them, as many as the library takes for the host GPU's memory heaps,
  *    every heap summed (rvg_graphics_device_pool_range), which the device
@@ -68,13 +71,19 @@
  * RVG_GRAPHICS_DISPLAYS_MAX (1 by default), display i head i of QEMU's UI,
  * with a console of its own. Under -display none the library opens a window
  * for each display, unless REIMS_VGPU_WINDOW is "0": each opens at its size
- * of the resolution property, "<width>x<height>" for every display or a
- * comma-separated list of one size per display, in the displays' order
- * (1920x1080 without it; QEMU's command line writes each comma ",,"), then
- * keeps the size the person gives it, and the guest follows it. With no
- * window (REIMS_VGPU_WINDOW "0", or another display of QEMU's), each display
- * offers the guest its size of the resolution property as its mode, at 60 Hz
- * (the config's headless mode, or with several sizes each display's own).
+ * of the resolution property, "<width>x<height>", or keeps its shape of it,
+ * "<width>:<height>", for every display or a comma-separated list of one per
+ * display, in the displays' order (1920x1080 without it; QEMU's command line
+ * writes each comma ",,"), then keeps the size the person gives it, and the
+ * guest follows it. A window that keeps a shape takes sizes in whole steps of
+ * it alone, the least size of its ratio a multiple of 16 pixels wide and an
+ * even number high (16:9's 32x18), opening at the largest size of whole steps
+ * at most 1080 pixels high (16:9 at 1920x1080); a shape whose step is more
+ * than RVG_WINDOW_RATIO_STEP_MAX pixels either way is refused (43:18 steps by
+ * 688x288). With no window (REIMS_VGPU_WINDOW "0", or another display of
+ * QEMU's), each display offers the guest its size of the resolution property
+ * as its mode, or its shape's opening size, at 60 Hz (the config's headless
+ * mode, or with several sizes each display's own).
  * A window's input reaches the guest through its display's console. A
  * console shows what its display shows, read back from the library on a
  * thread of the device's pool at each of its updates
@@ -206,6 +215,33 @@ typedef struct ReimsGraphicsRoute {
 } ReimsGraphicsRoute;
 
 /*
+ * A display's watch of its scanout's pages (scanout_written): the span the
+ * library last asked of, set on the display's refresh thread, and what the
+ * watches' BH found in the log since the display's last ask. All
+ * s->watch_lock protected.
+ */
+typedef struct ReimsGraphicsWatch {
+    bool on;         /* a watch runs: a span was asked since its last end */
+    uint32_t bar;    /* RVG_GRAPHICS_PCI_BAR_REGION or _SCANOUTS */
+    uint64_t offset; /* the span, in the BAR */
+    uint64_t length;
+    bool fresh;      /* the span is new since the BH's last look */
+    bool written;    /* the BH found it written, or could not tell */
+} ReimsGraphicsWatch;
+
+/*
+ * A BAR's memory under the scanouts' watch, BQL protected, with what its log
+ * cost since it started, which its stop logs (reims_graphics_watch_log_stop).
+ */
+typedef struct ReimsGraphicsWatchLog {
+    bool on;       /* the memory logs DIRTY_MEMORY_VGA */
+    pcibus_t addr; /* where the guest had it mapped at the BH's last look */
+    int64_t since; /* QEMU_CLOCK_REALTIME ns, at the log's start */
+    uint64_t looks;
+    uint64_t written; /* host pages a look found written in its range */
+} ReimsGraphicsWatchLog;
+
+/*
  * One of the device's displays, head `index` of QEMU's UI: its console, which
  * shows what the display shows, read back from the library, and its cursor.
  */
@@ -214,6 +250,7 @@ typedef struct ReimsGraphicsHead {
     uint32_t index;
     QemuConsole *con;
     bool read_running; /* s->read_lock protected: a read is in the library */
+    ReimsGraphicsWatch watch; /* s->watch_lock protected */
 
     /* Mutable state (BQL protected) */
     QEMUCursor *cursor;     /* the guest's cursor image, or NULL */
@@ -262,6 +299,17 @@ struct ReimsGraphicsPCIState {
     ThreadPool *pool; /* where the consoles' reads of the displays run */
     QemuMutex read_lock;
     QemuCond read_ended;
+
+    /*
+     * The displays' watches of their scanouts, asked on their refresh threads
+     * and carried out on the main loop under the BQL (reims_graphics_watch_bh),
+     * which logs a scanout's BAR only while a watch over it runs.
+     */
+    QemuMutex watch_lock;
+    QEMUBH *watch_bh;
+    bool watch_closed; /* watch_lock protected: the teardown ended them */
+    /* BAR 2's memory, then BAR 5's. */
+    ReimsGraphicsWatchLog watch_logs[2];
 
     /* The window's input, queued on its thread and run under the BQL. */
     QemuMutex event_lock;
@@ -989,16 +1037,51 @@ static void reims_graphics_cursor_move_cb(void *ctx)
     reims_graphics_cursor_move_at_cb(ctx, 0);
 }
 
+/* The greatest common divisor of a and b. */
+static uint32_t reims_graphics_gcd(uint32_t a, uint32_t b)
+{
+    while (b != 0) {
+        uint32_t r = a % b;
+
+        a = b;
+        b = r;
+    }
+    return a;
+}
+
+/*
+ * The step of shape a:b, reduced, into *w x *h: the least size of its ratio
+ * that is a multiple of 16 pixels wide and an even number high, as the
+ * library takes it (RvgWindowConfig's ratio_width). 16:9 steps by 32x18,
+ * 16:10 by 16x10, 4:3 by 16x12, 64:27 by 128x54.
+ */
+static void reims_graphics_shape_step(uint32_t a, uint32_t b, uint32_t *w,
+                                      uint32_t *h)
+{
+    uint32_t x = 16 / reims_graphics_gcd(a, 16);
+    uint32_t y = 2 / reims_graphics_gcd(b, 2);
+    uint32_t k = x / reims_graphics_gcd(x, y) * y;
+
+    *w = k * a;
+    *h = k * b;
+}
+
 /*
  * Each display's window's first size, or its mode where the device has no
- * window, from the resolution property, into sizes[0 .. displays - 1]: NULL
- * is 0x0 for every display, which the library takes as 1920x1080; else
- * "<width>x<height>", each 1 to 65535 pixels, for every display, or a
- * comma-separated list of exactly one such size per display. *count is how
- * many sizes the property gives: 1 for NULL and for one size.
+ * window, from the resolution property, into sizes[0 .. displays - 1], and
+ * the shape each window keeps, into shapes (0:0 for none): NULL is 0x0 for
+ * every display, which the library takes as 1920x1080; else for every
+ * display, or as a comma-separated list of exactly one per display, a size,
+ * "<width>x<height>", each 1 to 65535 pixels, or a shape, "<width>:<height>",
+ * each 1 to 65535, reduced. A shape's size is its mode where the device has
+ * no window, the size its window opens at: the largest of whole steps at
+ * most 1080 pixels high (and 65535 wide), one step at least. A shape whose
+ * step is more than RVG_WINDOW_RATIO_STEP_MAX pixels either way is refused.
+ * *count is how many sizes the property gives: 1 for NULL and for one size.
  */
 static bool reims_graphics_parse_resolution(const char *str, uint32_t displays,
                                             RvgDisplayCoord *sizes,
+                                            RvgDisplayCoord *shapes,
                                             uint32_t *count, Error **errp)
 {
     g_auto(GStrv) parts = NULL;
@@ -1007,6 +1090,7 @@ static bool reims_graphics_parse_resolution(const char *str, uint32_t displays,
     int w, h;
 
     memset(sizes, 0, displays * sizeof(*sizes));
+    memset(shapes, 0, displays * sizeof(*shapes));
     *count = 1;
     if (str == NULL) {
         return true;
@@ -1015,28 +1099,57 @@ static bool reims_graphics_parse_resolution(const char *str, uint32_t displays,
     n = g_strv_length(parts);
     if (n != 1 && n != displays) {
         error_setg(errp, "%s: resolution gives %" PRIu32 " sizes for %" PRIu32
-                   " display%s: give one size for every display, or one for "
-                   "each, not '%s'", TYPE_REIMS_GRAPHICS_PCI, n, displays,
-                   displays == 1 ? "" : "s", str);
+                   " display%s: give one size or shape for every display, "
+                   "or one for each, not '%s'", TYPE_REIMS_GRAPHICS_PCI, n,
+                   displays, displays == 1 ? "" : "s", str);
         return false;
     }
     for (i = 0; i < n; i++) {
+        uint32_t a, b, step_w, step_h, steps;
+        char sep;
+
         if (qemu_strtoi(parts[i], &endptr, 10, &w) || w <= 0 ||
-            w > UINT16_MAX || *endptr != 'x' ||
-            qemu_strtoi(endptr + 1, &endptr, 10, &h) || h <= 0 ||
+            w > UINT16_MAX || (*endptr != 'x' && *endptr != ':')) {
+            goto bad;
+        }
+        sep = *endptr;
+        if (qemu_strtoi(endptr + 1, &endptr, 10, &h) || h <= 0 ||
             h > UINT16_MAX || *endptr != '\0') {
-            error_setg(errp, "%s: resolution must be <width>x<height>, each 1 "
-                       "to 65535 pixels, not '%s'", TYPE_REIMS_GRAPHICS_PCI,
-                       parts[i]);
+            goto bad;
+        }
+        if (sep == 'x') {
+            sizes[i] = (RvgDisplayCoord) { .x = w, .y = h };
+            continue;
+        }
+        a = w / reims_graphics_gcd(w, h);
+        b = h / reims_graphics_gcd(w, h);
+        reims_graphics_shape_step(a, b, &step_w, &step_h);
+        if (step_w > RVG_WINDOW_RATIO_STEP_MAX ||
+            step_h > RVG_WINDOW_RATIO_STEP_MAX) {
+            error_setg(errp, "%s: resolution's shape %" PRIu32 ":%" PRIu32
+                       " keeps its window in steps of %" PRIu32 "x%" PRIu32
+                       " pixels, more than %d either way, not '%s'",
+                       TYPE_REIMS_GRAPHICS_PCI, a, b, step_w, step_h,
+                       RVG_WINDOW_RATIO_STEP_MAX, parts[i]);
             return false;
         }
-        sizes[i] = (RvgDisplayCoord) { .x = w, .y = h };
+        steps = MIN(MAX(1080 / step_h, 1), UINT16_MAX / step_w);
+        shapes[i] = (RvgDisplayCoord) { .x = a, .y = b };
+        sizes[i] = (RvgDisplayCoord) { .x = step_w * steps,
+                                       .y = step_h * steps };
     }
     for (i = n; i < displays; i++) {
         sizes[i] = sizes[0];
+        shapes[i] = shapes[0];
     }
     *count = n;
     return true;
+
+bad:
+    error_setg(errp, "%s: resolution must be <width>x<height> or a shape, "
+               "<width>:<height>, each 1 to 65535, not '%s'",
+               TYPE_REIMS_GRAPHICS_PCI, parts[i]);
+    return false;
 }
 
 /*
@@ -1754,6 +1867,232 @@ static void reims_graphics_pool_close(ReimsGraphicsPCIState *s)
 }
 
 /*
+ * The scanouts' watch (scanout_written). While a display's window shows the
+ * guest's scanout, its refresh thread asks at each refresh whether the guest
+ * wrote the scanout since its ask before, and draws it again only on a yes.
+ * The refresh thread holds no BQL and must not wait for it, as the display's
+ * VBLANK follows the ask: the ask takes what the last look at the log found
+ * and schedules the next look on the main loop (reims_graphics_watch_bh), so
+ * a write shows one refresh after the refresh it would show at. The look:
+ * - keeps DIRTY_MEMORY_VGA logging on a BAR's memory only while a watch over
+ *   it runs, so an accelerated desktop, which shows presented surfaces, has
+ *   the accelerator track no page of the device's;
+ * - takes one snapshot of a BAR's log over every display's span there, and
+ *   reads each span from it: a snapshot clears the log over 64 target pages
+ *   around the range it is given, so a snapshot per display would drop its
+ *   neighbours' writes;
+ * - gives the snapshot a range of whole host pages, as HVF re-protects the
+ *   range it clears and asserts on any other, and reads each span over its
+ *   host pages, since HVF sees only the first write to a page after a clear;
+ * - counts a span written where the log may not have held its writes: a new
+ *   span or watch, the log's start, and the BAR's move or mapping, since HVF
+ *   maps a new range writable.
+ */
+
+/*
+ * Stops @mr's log (@log) and says what it cost since its start: how long it
+ * ran, its looks and the host pages they found written in their ranges,
+ * which the looks count as they go, so the stop reads nothing of the log: a
+ * walk of the BAR's bitmap here would run on the main loop, under the BQL,
+ * as the desktop's first presented surface shows, and grow with the BAR. It
+ * states the BAR's page count, which bounds what the log's start costs under
+ * HVF: the start write-protects all of the BAR, and the first write to each
+ * page exits once; after that only the pages a look clears are protected
+ * again, and each page found written there cost one exit more. Under KVM
+ * only the pages a look clears are write-protected, and the guest's next
+ * write to one faults once in the kernel.
+ */
+static void reims_graphics_watch_log_stop(MemoryRegion *mr,
+                                          ReimsGraphicsWatchLog *log,
+                                          uint32_t bar)
+{
+    uint64_t page = qemu_real_host_page_size();
+
+    memory_region_set_log(mr, false, DIRTY_MEMORY_VGA);
+    info_report("%s: BAR %u's dirty log for the scanouts' watch ran %.3f s: "
+                "%" PRIu64 " looks found %" PRIu64 " pages of %" PRIu64
+                " bytes written in their ranges, of the BAR's %" PRIu64,
+                TYPE_REIMS_GRAPHICS_PCI, bar,
+                (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - log->since) / 1e9,
+                log->looks, log->written, page,
+                memory_region_size(mr) / page);
+    *log = (ReimsGraphicsWatchLog) { .addr = log->addr };
+}
+
+/* Reads the log of BAR 2 (@scanouts false) or 5 into @written. */
+static void reims_graphics_watch_look(ReimsGraphicsPCIState *s, bool scanouts,
+                                      const ReimsGraphicsWatch *spans,
+                                      bool *written)
+{
+    uint32_t bar = scanouts ? RVG_GRAPHICS_PCI_BAR_SCANOUTS
+                            : RVG_GRAPHICS_PCI_BAR_REGION;
+    MemoryRegion *mr = scanouts ? &s->scanouts : &s->region;
+    ReimsGraphicsWatchLog *log = &s->watch_logs[scanouts];
+    uint64_t page = qemu_real_host_page_size();
+    uint64_t size = 0, start = UINT64_MAX, end = 0, first, last;
+    DirtyBitmapSnapshot *snap;
+    bool any = false, moved;
+    pcibus_t addr;
+    uint32_t i;
+
+    /* No memory before realize makes it, and no BAR 5 on some devices. */
+    if (scanouts ? s->scanouts_made : memory_region_size(mr) > 0) {
+        size = QEMU_ALIGN_DOWN(memory_region_size(mr), page);
+    }
+    for (i = 0; i < s->displays; i++) {
+        if (!spans[i].on || spans[i].bar != bar) {
+            continue;
+        }
+        if (spans[i].offset >= size ||
+            spans[i].length > size - spans[i].offset) {
+            written[i] = true; /* no log of ours covers it */
+            continue;
+        }
+        any = true;
+        start = MIN(start, QEMU_ALIGN_DOWN(spans[i].offset, page));
+        end = MAX(end, QEMU_ALIGN_UP(spans[i].offset + spans[i].length, page));
+    }
+    moved = false;
+    if (any && !log->on) {
+        memory_region_set_log(mr, true, DIRTY_MEMORY_VGA);
+        log->on = true;
+        log->since = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        moved = true;
+    } else if (!any && log->on) {
+        reims_graphics_watch_log_stop(mr, log, bar);
+    }
+    if (!any) {
+        return;
+    }
+    addr = scanouts && !qatomic_read(&s->scanouts_on)
+               ? PCI_BAR_UNMAPPED
+               : pci_get_bar_addr(PCI_DEVICE(s), bar);
+    moved |= addr != log->addr;
+    log->addr = addr;
+    snap = memory_region_snapshot_and_clear_dirty(mr, start, end - start,
+                                                  DIRTY_MEMORY_VGA);
+    log->looks++;
+    for (first = start; first < end; first += page) {
+        log->written += memory_region_snapshot_get_dirty(mr, snap, first, page);
+    }
+    for (i = 0; i < s->displays; i++) {
+        if (!spans[i].on || spans[i].bar != bar || written[i]) {
+            continue;
+        }
+        first = QEMU_ALIGN_DOWN(spans[i].offset, page);
+        last = QEMU_ALIGN_UP(spans[i].offset + spans[i].length, page);
+        written[i] = moved || spans[i].fresh ||
+                     memory_region_snapshot_get_dirty(mr, snap, first,
+                                                      last - first);
+    }
+    g_free(snap);
+}
+
+/* The look at the log the displays' asks schedule, under the BQL. */
+static void reims_graphics_watch_bh(void *opaque)
+{
+    ReimsGraphicsPCIState *s = opaque;
+    ReimsGraphicsWatch spans[RVG_GRAPHICS_DISPLAYS_MAX];
+    bool written[RVG_GRAPHICS_DISPLAYS_MAX] = { false };
+    ReimsGraphicsWatch *watch;
+    uint32_t i;
+
+    assert(bql_locked());
+    WITH_QEMU_LOCK_GUARD(&s->watch_lock) {
+        if (s->watch_closed) {
+            return;
+        }
+        for (i = 0; i < s->displays; i++) {
+            spans[i] = s->heads[i].watch;
+            s->heads[i].watch.fresh = false;
+        }
+    }
+    reims_graphics_watch_look(s, false, spans, written);
+    reims_graphics_watch_look(s, true, spans, written);
+    WITH_QEMU_LOCK_GUARD(&s->watch_lock) {
+        for (i = 0; i < s->displays; i++) {
+            watch = &s->heads[i].watch;
+            /* A span asked since the look is the next look's. */
+            if (written[i] && watch->on && watch->bar == spans[i].bar &&
+                watch->offset == spans[i].offset &&
+                watch->length == spans[i].length) {
+                watch->written = true;
+            }
+        }
+    }
+}
+
+/*
+ * The library's scanout_written, on display @display's refresh thread, the
+ * BQL not held: it answers from the last look and schedules the next.
+ */
+static bool reims_graphics_pci_scanout_written_cb(void *ctx, uint32_t display,
+                                                  uint32_t bar,
+                                                  uint64_t offset,
+                                                  uint64_t length)
+{
+    ReimsGraphicsPCIState *s = ctx;
+    ReimsGraphicsWatch *watch;
+    bool written = true;
+
+    /* The display's VBLANK waits on this call: it never holds the BQL. */
+    assert(!bql_locked());
+    if (display >= s->displays ||
+        (bar != RVG_GRAPHICS_PCI_BAR_REGION &&
+         bar != RVG_GRAPHICS_PCI_BAR_SCANOUTS && length)) {
+        return true;
+    }
+    watch = &s->heads[display].watch;
+    WITH_QEMU_LOCK_GUARD(&s->watch_lock) {
+        if (s->watch_closed) {
+            return true;
+        }
+        if (!length) {
+            *watch = (ReimsGraphicsWatch) { .on = false };
+        } else if (!watch->on || watch->bar != bar ||
+                   watch->offset != offset || watch->length != length) {
+            *watch = (ReimsGraphicsWatch) {
+                .on = true,
+                .bar = bar,
+                .offset = offset,
+                .length = length,
+                .fresh = true,
+            };
+        } else {
+            written = watch->written;
+            watch->written = false;
+        }
+        /* Under the lock: the teardown's close schedules no look past it. */
+        qemu_bh_schedule(s->watch_bh);
+    }
+    return written;
+}
+
+/*
+ * The teardown's part, under the BQL, before the device's release: every
+ * watch ends, and the BARs' memory logs no more.
+ */
+static void reims_graphics_watch_close(ReimsGraphicsPCIState *s)
+{
+    uint32_t i;
+
+    WITH_QEMU_LOCK_GUARD(&s->watch_lock) {
+        s->watch_closed = true;
+        for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
+            s->heads[i].watch = (ReimsGraphicsWatch) { .on = false };
+        }
+    }
+    if (s->watch_logs[0].on) {
+        reims_graphics_watch_log_stop(&s->region, &s->watch_logs[0],
+                                      RVG_GRAPHICS_PCI_BAR_REGION);
+    }
+    if (s->watch_logs[1].on) {
+        reims_graphics_watch_log_stop(&s->scanouts, &s->watch_logs[1],
+                                      RVG_GRAPHICS_PCI_BAR_SCANOUTS);
+    }
+}
+
+/*
  * The host's physical address bits, as KVM and WHPX bound a guest physical
  * address they map by them: CPUID leaf 0x80000008's EAX[7:0], or 36 where the
  * host has no such leaf, as QEMU's host_cpu_phys_bits answers, which only the
@@ -2294,6 +2633,9 @@ static void reims_graphics_pci_init(Object *obj)
     qemu_cond_init(&s->read_ended);
     qemu_mutex_init(&s->pool_lock);
     QSIMPLEQ_INIT(&s->pool_asks);
+    qemu_mutex_init(&s->watch_lock);
+    s->watch_logs[0].addr = PCI_BAR_UNMAPPED;
+    s->watch_logs[1].addr = PCI_BAR_UNMAPPED;
     s->pool_pieces = g_ptr_array_new();
     for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
         s->heads[i].s = s;
@@ -2407,6 +2749,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
         msix_uninit(dev, &s->bar0, &s->bar0);
     }
     reims_graphics_pool_close(s);
+    reims_graphics_watch_close(s);
     device = s->device;
     s->device = NULL;
     if (quit) {
@@ -2935,6 +3278,7 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         .cursor_move_at = reims_graphics_cursor_move_at_cb,
         .pool_add = reims_graphics_pool_add_cb,
         .pool_remove = reims_graphics_pool_remove_cb,
+        .scanout_written = reims_graphics_pci_scanout_written_cb,
     };
     /* Each display's window, its callbacks' ctx the display's head. */
     RvgWindowCallbacks window_callbacks[RVG_GRAPHICS_DISPLAYS_MAX];
@@ -2964,8 +3308,12 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     };
     RvgMemoryMap memory_map;
     RvgStatus status;
-    /* Each display's size of the resolution property, and how many it gave */
+    /*
+     * Each display's size of the resolution property, the shape its window
+     * keeps (0:0 for none), and how many it gave
+     */
     RvgDisplayCoord sizes[RVG_GRAPHICS_DISPLAYS_MAX];
+    RvgDisplayCoord shapes[RVG_GRAPHICS_DISPLAYS_MAX];
     uint32_t size_count;
     uint8_t *base;
     uint64_t size;
@@ -2983,13 +3331,13 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         return;
     }
     if (!reims_graphics_parse_resolution(s->resolution, s->displays, sizes,
-                                         &size_count, errp)) {
+                                         shapes, &size_count, errp)) {
         return;
     }
     /*
      * Under -display none, a window per display, each at its size of the
-     * resolution property: the library opens it at that mode, and ignores the
-     * flags.
+     * resolution property, or keeping its shape: the library opens it at
+     * that mode, and ignores the flags.
      */
     for (i = 0; i < s->displays; i++) {
         window_callbacks[i] = (RvgWindowCallbacks) {
@@ -3003,8 +3351,11 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         window_configs[i] = (RvgWindowConfig) {
             .struct_size = sizeof(window_configs[i]),
             .callbacks = &window_callbacks[i],
-            .mode_width = sizes[i].x,
-            .mode_height = sizes[i].y,
+            /* A shape's window opens at the library's size of it. */
+            .mode_width = shapes[i].x ? 0 : sizes[i].x,
+            .mode_height = shapes[i].x ? 0 : sizes[i].y,
+            .ratio_width = shapes[i].x,
+            .ratio_height = shapes[i].y,
         };
         if (i > 0) {
             display_windows[i - 1] = &window_configs[i];
@@ -3089,6 +3440,7 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     /* The windows' input runs from here on; the callbacks need the BHs. */
     s->event_bh = qemu_bh_new(reims_graphics_event_bh, s);
     s->pool_bh = qemu_bh_new(reims_graphics_pool_bh, s);
+    s->watch_bh = qemu_bh_new(reims_graphics_watch_bh, s);
     status = rvg_graphics_device_create(&config, &s->device);
     if (status != RVG_OK) {
         error_setg(errp, "%s: rvg_graphics_device_create: %s",
@@ -3259,6 +3611,10 @@ static void reims_graphics_pci_finalize(Object *obj)
     }
     g_ptr_array_free(s->pool_pieces, true);
     qemu_mutex_destroy(&s->pool_lock);
+    if (s->watch_bh) {
+        qemu_bh_delete(s->watch_bh);
+    }
+    qemu_mutex_destroy(&s->watch_lock);
 }
 
 static const Property reims_graphics_pci_properties[] = {
