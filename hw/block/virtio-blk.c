@@ -1198,6 +1198,15 @@ static void virtio_blk_dma_restart_bh(void *opaque)
     blk_dec_in_flight(s->conf.conf.blk);
 }
 
+static void virtio_blk_prepare_start(void *opaque, bool running, RunState state)
+{
+    VirtIOBlock *s = opaque;
+
+    if (running && !s->blk_ram_registrar.blk) {
+        blk_ram_registrar_init(&s->blk_ram_registrar, s->blk);
+    }
+}
+
 static void virtio_blk_dma_restart_cb(void *opaque, bool running,
                                       RunState state)
 {
@@ -1996,10 +2005,18 @@ static void virtio_blk_device_realize(DeviceState *dev, Error **errp)
      * This must be after virtio_init() so virtio_blk_dma_restart_cb() gets
      * called after ->start_ioeventfd() has already set blk's AioContext.
      */
-    s->change =
-        qdev_add_vm_change_state_handler(dev, virtio_blk_dma_restart_cb, NULL, s);
+    s->change = qdev_add_vm_change_state_handler_full(
+        dev, virtio_blk_dma_restart_cb, virtio_blk_prepare_start, NULL, s);
 
-    blk_ram_registrar_init(&s->blk_ram_registrar, s->blk);
+    if (runstate_check(RUN_STATE_INMIGRATE)) {
+        /*
+         * Incoming device load may create RAMBlocks from a coroutine.
+         * Register the complete RAM list before the first queue restart.
+         */
+        s->blk_ram_registrar = (BlockRAMRegistrar){ 0 };
+    } else {
+        blk_ram_registrar_init(&s->blk_ram_registrar, s->blk);
+    }
     blk_set_dev_ops(s->blk, &virtio_block_ops, s);
 
     blk_iostatus_enable(s->blk);
