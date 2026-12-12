@@ -1,3 +1,9 @@
+if have_tools and host_os == 'windows' and not meson.is_cross_build()
+  test('io-raw-create-win32', python,
+       args: [files('raw-create-win32.py'), qemu_img],
+       suite: 'block')
+endif
+
 if not have_tools or host_os == 'windows'
   subdir_done()
 endif
