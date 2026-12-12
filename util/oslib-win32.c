@@ -29,6 +29,7 @@
 #include "qemu/osdep.h"
 #include <windows.h>
 #include "qapi/error.h"
+#include "qemu/atomic.h"
 #include "qemu/main-loop.h"
 #include "trace.h"
 #include "qemu/sockets.h"
@@ -277,7 +278,8 @@ static void *prealloc_touch_pages(void *opaque)
     size_t i;
 
     for (i = 0; i < r->pages; i++) {
-        memset(r->area + r->pagesize * i, 0, 1);
+        /* Fault the page in writable without overwriting concurrent writes. */
+        qatomic_or((volatile uint8_t *)(r->area + r->pagesize * i), 0);
     }
     return NULL;
 }
@@ -321,8 +323,7 @@ bool qemu_prealloc_mem(int fd, char *area, size_t sz, int max_threads,
 
     win32_ensure_normal_memory_priority();
 
-    sz = (sz + pagesize - 1) & -pagesize;
-    pages = sz / pagesize;
+    pages = sz / pagesize + (sz % pagesize != 0);
     threads = MAX(1, MIN(max_threads, 64));
     if ((size_t)threads > pages) {
         threads = MAX(1, (int)pages);
