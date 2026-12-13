@@ -990,20 +990,11 @@ static void raw_close(BlockDriverState *bs)
     }
 }
 
-static int coroutine_fn raw_co_truncate(BlockDriverState *bs, int64_t offset,
-                                        bool exact, PreallocMode prealloc,
-                                        BdrvRequestFlags flags, Error **errp)
+static int raw_set_eof(HANDLE file, int64_t offset, Error **errp)
 {
-    BDRVRawState *s = bs->opaque;
     FILE_END_OF_FILE_INFO info = { .EndOfFile.QuadPart = offset };
 
-    if (prealloc != PREALLOC_MODE_OFF) {
-        error_setg(errp, "Unsupported preallocation mode '%s'",
-                   PreallocMode_str(prealloc));
-        return -ENOTSUP;
-    }
-
-    if (!SetFileInformationByHandle(s->hfile, FileEndOfFileInfo,
+    if (!SetFileInformationByHandle(file, FileEndOfFileInfo,
                                     &info, sizeof(info))) {
         DWORD err = GetLastError();
 
@@ -1011,6 +1002,20 @@ static int coroutine_fn raw_co_truncate(BlockDriverState *bs, int64_t offset,
         return win32_error_to_errno(err);
     }
     return 0;
+}
+
+static int coroutine_fn raw_co_truncate(BlockDriverState *bs, int64_t offset,
+                                        bool exact, PreallocMode prealloc,
+                                        BdrvRequestFlags flags, Error **errp)
+{
+    BDRVRawState *s = bs->opaque;
+
+    if (prealloc != PREALLOC_MODE_OFF) {
+        error_setg(errp, "Unsupported preallocation mode '%s'",
+                   PreallocMode_str(prealloc));
+        return -ENOTSUP;
+    }
+    return raw_set_eof(s->hfile, offset, errp);
 }
 
 static int64_t coroutine_fn raw_co_getlength(BlockDriverState *bs)
@@ -1086,7 +1091,8 @@ static int64_t coroutine_fn raw_co_get_allocated_file_size(BlockDriverState *bs)
 static int raw_co_create(BlockdevCreateOptions *options, Error **errp)
 {
     BlockdevCreateOptionsFile *file_opts;
-    int fd;
+    HANDLE file;
+    int fd, ret;
 
     assert(options->driver == BLOCKDEV_DRIVER_FILE);
     file_opts = &options->u.file;
@@ -1103,13 +1109,29 @@ static int raw_co_create(BlockdevCreateOptions *options, Error **errp)
     fd = qemu_create(file_opts->filename, O_WRONLY | O_TRUNC | O_BINARY,
                      0644, errp);
     if (fd < 0) {
-        return -EIO;
+        return errno ? -errno : -EIO;
     }
     set_sparse(fd);
-    ftruncate(fd, file_opts->size);
-    qemu_close(fd);
+    file = (HANDLE)_get_osfhandle(fd);
+    if (file == INVALID_HANDLE_VALUE) {
+        int handle_errno = errno;
 
-    return 0;
+        ret = handle_errno ? -handle_errno : -EIO;
+        error_setg_errno(errp, -ret, "Could not get file handle");
+    } else {
+        ret = raw_set_eof(file, file_opts->size, errp);
+    }
+
+    if (qemu_close(fd) < 0) {
+        int close_errno = errno;
+
+        if (!ret) {
+            ret = close_errno ? -close_errno : -EIO;
+            error_setg_errno(errp, -ret, "Could not close '%s'",
+                             file_opts->filename);
+        }
+    }
+    return ret;
 }
 
 static int coroutine_fn GRAPH_RDLOCK
