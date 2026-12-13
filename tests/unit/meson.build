@@ -60,6 +60,7 @@ tests = {
 
 if host_os == 'windows'
   tests += {'test-win32-fdset': []}
+  tests += {'test-oslib-win32-prealloc': []}
 endif
 
 if have_system or have_tools
