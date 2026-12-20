@@ -63,6 +63,11 @@ if host_os == 'windows'
   tests += {'test-oslib-win32-prealloc': []}
 endif
 
+# all code tested by test-prealloc-collapse is Linux's, in util/oslib-posix.c
+if host_os == 'linux'
+  tests += {'test-prealloc-collapse': []}
+endif
+
 if have_system or have_tools
   tests += {
     'test-qmp-event': [testqapi],

@@ -86,11 +86,16 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_BOCHS_DISPLAY') and                                   \
    pixman.found() ? ['display-screendump-test'] : []) +                                     \
   (config_all_devices.has_key('CONFIG_HDA') ? ['intel-hda-test'] : []) +                    \
+  (host_os == 'linux' and pipewire.found() and                                              \
+   (config_all_devices.has_key('CONFIG_HDA') or                                             \
+    config_all_devices.has_key('CONFIG_VIRTIO_SND')) ? ['audio-pipewire-test'] : []) +      \
   (config_all_devices.has_key('CONFIG_I82801B11') ? ['i82801b11-test'] : []) +             \
   (config_all_devices.has_key('CONFIG_IOH3420') ? ['ioh3420-test'] : []) +                  \
   (config_all_devices.has_key('CONFIG_LPC_ICH9') ? ['lpc-ich9-test'] : []) +              \
   (config_all_devices.has_key('CONFIG_MC146818RTC') ? ['rtc-test'] : []) +                  \
   (config_all_devices.has_key('CONFIG_VIRTIO_PCI') ? ['virtio-pci-caps-test'] : []) +       \
+  (config_all_devices.has_key('CONFIG_REIMS_WLAN_PCI') ? ['reims-wlan-pci-test'] : []) +    \
+  (config_all_devices.has_key('CONFIG_REIMS_BT_UART') ? ['reims-bt-uart-test'] : []) +      \
   (config_all_devices.has_key('CONFIG_USB_UHCI') ? ['usb-hcd-uhci-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_USB_UHCI') and                                        \
    config_all_devices.has_key('CONFIG_USB_EHCI') ? ['usb-hcd-ehci-test'] : []) +            \
