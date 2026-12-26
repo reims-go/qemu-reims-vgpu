@@ -643,6 +643,46 @@ static void uip_stuck(void)
 
 #define RTC_PERIOD_TEST_NR  50
 
+static uint64_t wait_periodic_timer(uint64_t real_time, int period_code)
+{
+    uint64_t periodic_time = real_time;
+    periodic_time += NANOSECONDS_PER_SECOND >> (16 - period_code);
+
+    cmos_write(RTC_REG_A, period_code);
+    while (!(cmos_read(RTC_REG_C) & REG_C_PF)) {
+        real_time = clock_step_next();
+        g_assert_cmpint(real_time, <, periodic_time + 100);
+    }
+
+    g_assert_cmpint(real_time, <, periodic_time + 100);
+    g_assert_cmpint(real_time, >, periodic_time - 100);
+    return real_time;
+}
+
+static void periodic_timer(void)
+{
+    int i;
+    uint64_t real_time;
+
+    /* disable all interrupts. */
+    cmos_write(RTC_REG_A, 0);
+    cmos_write(RTC_REG_B, cmos_read(RTC_REG_B) &
+                                   ~(REG_B_PIE | REG_B_AIE | REG_B_UIE));
+
+    /* wait for the first timer without assertions, to synchronize and clear PF */
+    cmos_read(RTC_REG_C);
+    cmos_write(RTC_REG_A, 10);
+    real_time = clock_step_next();
+    while (!(cmos_read(RTC_REG_C) & REG_C_PF)) {
+        real_time = clock_step_next();
+    }
+
+    for (i = 0; i < RTC_PERIOD_TEST_NR; i++) {
+        real_time = wait_periodic_timer(real_time, RTC_PERIOD_CODE1);
+        real_time = wait_periodic_timer(real_time, RTC_PERIOD_CODE2);
+    }
+}
+
 static uint64_t wait_periodic_interrupt(uint64_t real_time)
 {
     while (!get_irq(RTC_ISA_IRQ)) {
@@ -653,7 +693,7 @@ static uint64_t wait_periodic_interrupt(uint64_t real_time)
     return real_time;
 }
 
-static void periodic_timer(void)
+static void periodic_interrupt(void)
 {
     int i;
     uint64_t period_clocks, period_time, start_time, real_time;
@@ -684,6 +724,111 @@ static void periodic_timer(void)
                     NANOSECONDS_PER_SECOND * 0.5);
 }
 
+/*
+ * With PF set, the period a guest writes while the periodic interrupt is off
+ * holds from when it turns the interrupt on, whatever the period before.
+ */
+static void periodic_shorter_while_off(void)
+{
+    static const uint8_t between[] = { RTC_PERIOD_CODE2, 0 };
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(between); i++) {
+        uint8_t b = cmos_read(RTC_REG_B) & ~(REG_B_PIE | REG_B_AIE | REG_B_UIE);
+        int64_t start, tick;
+
+        cmos_write(RTC_REG_B, b);
+        cmos_write(RTC_REG_A, RTC_PERIOD_CODE2);
+        cmos_read(RTC_REG_C);
+        /* A period and more: PF is set again, and nothing reads it. */
+        clock_step(NANOSECONDS_PER_SECOND);
+
+        /* The tick that is due comes, and the next is half a second ahead. */
+        cmos_write(RTC_REG_B, b | REG_B_PIE);
+        start = clock_step(NANOSECONDS_PER_SECOND / 1000);
+        cmos_write(RTC_REG_A, between[i]);
+        cmos_write(RTC_REG_B, b);
+        cmos_write(RTC_REG_A, 3);
+        cmos_write(RTC_REG_B, b | REG_B_PIE);
+
+        cmos_read(RTC_REG_C);
+        do {
+            tick = clock_step_next();
+        } while (!(cmos_read(RTC_REG_C) & REG_C_PF));
+        g_assert_cmpint(tick - start, <=,
+                        periodic_clock_to_ns(periodic_period_to_clock(3)) + 1);
+    }
+    cmos_write(RTC_REG_B, cmos_read(RTC_REG_B) & ~REG_B_PIE);
+}
+
+/*
+ * On the host's clock, the guest's seconds begin with the host's: whenever a
+ * guest reads the seconds, they are those the host's clock shows.
+ */
+static void host_second(void)
+{
+    QTestState *vm_clock = global_qtest;
+    int64_t end;
+
+    /* A clock that starts at a whole second is far from the host's here. */
+    do {
+        g_usleep(10 * 1000);
+    } while (g_get_real_time() % G_USEC_PER_SEC < G_USEC_PER_SEC * 3 / 10 ||
+             g_get_real_time() % G_USEC_PER_SEC > G_USEC_PER_SEC / 2);
+
+    global_qtest = qtest_init("-rtc base=utc,clock=host");
+    end = g_get_monotonic_time() + G_USEC_PER_SEC * 5 / 4;
+    do {
+        int64_t before = g_get_real_time() / G_USEC_PER_SEC;
+        int sec = bcd2dec(cmos_read(RTC_SECONDS));
+        int64_t after = g_get_real_time() / G_USEC_PER_SEC;
+
+        g_assert_cmpint((sec - before % 60 + 60) % 60, <=, after - before);
+    } while (g_get_monotonic_time() < end);
+
+    qtest_quit(global_qtest);
+    global_qtest = vm_clock;
+}
+
+/*
+ * Firmware writes the century, and may write more, while the clock runs. That
+ * sets the date alone: the second goes on from where it is, and a second that
+ * passed since the last read is not lost.
+ */
+static void write_running(void)
+{
+    QTestState *vm_clock = global_qtest;
+    uint8_t century;
+
+    global_qtest = qtest_init("-rtc base=2026-12-24T02:00:00,clock=vm");
+    century = cmos_read(RTC_CENTURY);
+
+    clock_step(700 * 1000 * 1000);
+    cmos_write(RTC_CENTURY, century);
+    clock_step(600 * 1000 * 1000);
+    g_assert_cmphex(cmos_read(RTC_SECONDS), ==, 0x01);
+
+    /* 3.7 s, with nothing read since 1.3 s. */
+    clock_step(2400 * 1000 * 1000LL);
+    cmos_write(RTC_CENTURY, century);
+    g_assert_cmphex(cmos_read(RTC_SECONDS), ==, 0x03);
+    clock_step(600 * 1000 * 1000);
+    g_assert_cmphex(cmos_read(RTC_SECONDS), ==, 0x04);
+
+    cmos_write(RTC_MINUTES, 0x30);
+    cmos_write(RTC_HOURS, 0x05);
+    clock_step(600 * 1000 * 1000);
+    g_assert_cmphex(cmos_read(RTC_SECONDS), ==, 0x04);
+    clock_step(200 * 1000 * 1000);
+    g_assert_cmphex(cmos_read(RTC_SECONDS), ==, 0x05);
+    g_assert_cmphex(cmos_read(RTC_MINUTES), ==, 0x30);
+    g_assert_cmphex(cmos_read(RTC_HOURS), ==, 0x05);
+    g_assert_cmphex(cmos_read(RTC_CENTURY), ==, century);
+
+    qtest_quit(global_qtest);
+    global_qtest = vm_clock;
+}
+
 int main(int argc, char **argv)
 {
     QTestState *s;
@@ -708,7 +853,12 @@ int main(int argc, char **argv)
     qtest_add_func("/rtc/update/divider-reset", divider_reset);
     qtest_add_func("/rtc/update/uip-stuck", uip_stuck);
     qtest_add_func("/rtc/misc/fuzz-registers", fuzz_registers);
-    qtest_add_func("/rtc/periodic/interrupt", periodic_timer);
+    qtest_add_func("/rtc/periodic/timer", periodic_timer);
+    qtest_add_func("/rtc/periodic/interrupt", periodic_interrupt);
+    qtest_add_func("/rtc/periodic/shorter-while-off",
+                   periodic_shorter_while_off);
+    qtest_add_func("/rtc/check-time/host-second", host_second);
+    qtest_add_func("/rtc/update/write-running", write_running);
 
     ret = g_test_run();
 

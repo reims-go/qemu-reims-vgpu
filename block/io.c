@@ -703,6 +703,10 @@ bdrv_wait_serialising_requests_locked(BdrvTrackedRequest *self)
 {
     BdrvTrackedRequest *req;
 
+    if (!qatomic_read(&self->bs->serialising_in_flight)) {
+        return;
+    }
+
     while ((req = bdrv_find_conflicting_request(self))) {
         /*
          * If this request is the active owner of the data blocks it accesses,
@@ -3039,6 +3043,19 @@ void bdrv_aio_cancel_async(BlockAIOCB *acb)
 /**************************************************************/
 /* Coroutine block device emulation */
 
+void coroutine_fn bdrv_co_wait_write_out(BlockDriverState *bs)
+{
+    IO_CODE();
+    assert_bdrv_graph_readable();
+
+    for (; bs && bs->drv; bs = bdrv_primary_bs(bs)) {
+        if (bs->drv->bdrv_co_wait_write_out) {
+            bs->drv->bdrv_co_wait_write_out(bs);
+            return;
+        }
+    }
+}
+
 int coroutine_fn bdrv_co_flush(BlockDriverState *bs)
 {
     BdrvChild *primary_child = bdrv_primary_child(bs);
@@ -3472,13 +3489,20 @@ bdrv_register_buf_rollback(BlockDriverState *bs, void *host, size_t size,
     }
 }
 
+/*
+ * Both this and bdrv_unregister_buf() may run in a coroutine of the main loop,
+ * where GRAPH_RDLOCK_GUARD_MAINLOOP() asserts: a device that maps RAM as its
+ * state is loaded gets here from the incoming migration's coroutine, through
+ * the RAM block notifiers. Neither function yields, and only the main thread
+ * changes the graph, so it stays as it is from their start to their end.
+ */
 bool bdrv_register_buf(BlockDriverState *bs, void *host, size_t size,
                        Error **errp)
 {
     BdrvChild *child;
 
     GLOBAL_STATE_CODE();
-    GRAPH_RDLOCK_GUARD_MAINLOOP();
+    assume_graph_lock();
 
     if (bs->drv && bs->drv->bdrv_register_buf) {
         if (!bs->drv->bdrv_register_buf(bs, host, size, errp)) {
@@ -3499,7 +3523,7 @@ void bdrv_unregister_buf(BlockDriverState *bs, void *host, size_t size)
     BdrvChild *child;
 
     GLOBAL_STATE_CODE();
-    GRAPH_RDLOCK_GUARD_MAINLOOP();
+    assume_graph_lock();
 
     if (bs->drv && bs->drv->bdrv_unregister_buf) {
         bs->drv->bdrv_unregister_buf(bs, host, size);
@@ -3636,6 +3660,16 @@ int coroutine_fn bdrv_co_copy_range(BdrvChild *src, int64_t src_offset,
                                    bytes, read_flags, write_flags);
 }
 
+void coroutine_fn bdrv_co_child_notify_resize(BdrvChild *c)
+{
+    IO_CODE();
+    assert_bdrv_graph_readable();
+
+    if (c->klass->resize) {
+        c->klass->resize(c);
+    }
+}
+
 void coroutine_fn bdrv_co_parent_cb_resize(BlockDriverState *bs)
 {
     BdrvChild *c;
@@ -3644,9 +3678,7 @@ void coroutine_fn bdrv_co_parent_cb_resize(BlockDriverState *bs)
     assert_bdrv_graph_readable();
 
     QLIST_FOREACH(c, &bs->parents, next_parent) {
-        if (c->klass->resize) {
-            c->klass->resize(c);
-        }
+        bdrv_co_child_notify_resize(c);
     }
 }
 

@@ -75,7 +75,7 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_I440FX') ? ['numa-test'] : []) +                      \
   (config_all_devices.has_key('CONFIG_I440FX') ? ['test-x86-cpuid-compat'] : []) +          \
   (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-test'] : []) +           \
-  (config_all_devices.has_key('CONFIG_SGA') ? ['boot-serial-test'] : []) +                  \
+  ['boot-serial-test'] + \
   (config_all_devices.has_key('CONFIG_ISA_IPMI_KCS') ? ['ipmi-kcs-test'] : []) +            \
   (host_os == 'linux' and                                                                  \
    config_all_devices.has_key('CONFIG_ISA_IPMI_BT') and
@@ -94,12 +94,16 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_LPC_ICH9') ? ['lpc-ich9-test'] : []) +              \
   (config_all_devices.has_key('CONFIG_MC146818RTC') ? ['rtc-test'] : []) +                  \
   (config_all_devices.has_key('CONFIG_VIRTIO_PCI') ? ['virtio-pci-caps-test'] : []) +       \
-  (config_all_devices.has_key('CONFIG_REIMS_WLAN_PCI') ? ['reims-wlan-pci-test'] : []) +    \
-  (config_all_devices.has_key('CONFIG_REIMS_BT_UART') ? ['reims-bt-uart-test'] : []) +      \
+  (host_os == 'linux' and config_all_devices.has_key('CONFIG_REIMS_GRAPHICS_PCI') ?         \
+   ['reims-graphics-load-test'] : []) +                                                     \
+  (config_all_devices.has_key('CONFIG_REIMS_WLAN') ? ['reims-wlan-test'] : []) +            \
+  (host_os != 'windows' ? ['save-shutdown-test'] : []) +                                    \
   (config_all_devices.has_key('CONFIG_USB_UHCI') ? ['usb-hcd-uhci-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_USB_UHCI') and                                        \
    config_all_devices.has_key('CONFIG_USB_EHCI') ? ['usb-hcd-ehci-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_USB_XHCI_NEC') ? ['usb-hcd-xhci-test'] : []) +        \
+  (config_all_devices.has_key('CONFIG_USB_UHCI') and                                        \
+   host_os == 'linux' and libusb.found() ? ['usb-host-test'] : []) +                        \
   (config_all_devices.has_key('CONFIG_TPM_CRB') ? ['tpm-crb-test'] : []) +                  \
   (config_all_devices.has_key('CONFIG_TPM_CRB') ? ['tpm-crb-swtpm-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_TPM_TIS_ISA') ? ['tpm-tis-test'] : []) +              \
@@ -267,6 +271,8 @@ qtests_exynos4210 = \
 qtests_arm = \
   (config_all_devices.has_key('CONFIG_OLIMEX_STM32_H405') ? \
    ['stm32f405-timer-test', 'stm32f405-rcc-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_NETDUINO2') and
+   config_all_devices.has_key('CONFIG_SSI_M25P80') ? ['stm32f2xx-spi-test'] : []) + \
   (config_all_devices.has_key('CONFIG_MPS2') ? ['sse-timer-test'] : []) + \
   (config_all_devices.has_key('CONFIG_CMSDK_APB_DUALTIMER') ? ['cmsdk-apb-dualtimer-test'] : []) + \
   (config_all_devices.has_key('CONFIG_CMSDK_APB_TIMER') ? ['cmsdk-apb-timer-test'] : []) + \
@@ -307,6 +313,11 @@ qtests_aarch64 = \
    config_all_devices.has_key('CONFIG_ARM_VIRT') ?
    ['iommu-smmuv3-test'] : []) + \
   (config_all_devices.has_key('CONFIG_WDT_SBSA') ? ['sbsa-gwdt-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_VMAPPLE_VIRTIO_BLK') and
+   config_all_devices.has_key('CONFIG_ARM_VIRT') ?
+   ['vmapple-virtio-blk-test'] : []) + \
+  (config_all_accel.has_key('CONFIG_HVF') and have_hmp and
+   config_all_devices.has_key('CONFIG_ARM_VIRT') ? ['hvf-vcpu-exit-test'] : []) + \
   qtests_cxl +                                                                                  \
   ['arm-cpu-features',
    'numa-test',
@@ -466,6 +477,12 @@ qtests = {
   'netdev-socket': files('netdev-socket.c', '../unit/socket-helpers.c'),
 }
 
+if reims_vgpu.found()
+  # The device's wire header, from the library's package; nothing is linked.
+  qtests += {'reims-wlan-test': [reims_vgpu.partial_dependency(compile_args: true,
+                                                               includes: true)]}
+endif
+
 if vnc.found()
   gvnc = dependency('gvnc-1.0', method: 'pkg-config', required: false)
   if gvnc.found()
@@ -485,6 +502,15 @@ endif
 
 if dbus_display
   qtests += {'dbus-display-test': [dbus_display1, gio]}
+endif
+
+# usb-host-test loads this before the real libusb
+if host_os == 'linux' and libusb.found()
+  fake_libusb = shared_module('fake-libusb', files('fake-libusb.c'),
+                              name_prefix: '',
+                              gnu_symbol_visibility: 'default',
+                              dependencies: [glib, libusb.partial_dependency(compile_args: true,
+                                                                             includes: true)])
 endif
 
 qtest_executables = {}
@@ -514,6 +540,11 @@ foreach dir : target_dirs
   if have_qemu_vnc
     qtest_env.set('QTEST_QEMU_VNC_BINARY', './tools/qemu-vnc/qemu-vnc')
     test_deps += [qemu_vnc]
+  endif
+
+  if host_os == 'linux' and libusb.found()
+    qtest_env.set('QTEST_FAKE_LIBUSB', fake_libusb.full_path())
+    test_deps += [fake_libusb]
   endif
 
   qtest_env.set('PYTHON', python.full_path())

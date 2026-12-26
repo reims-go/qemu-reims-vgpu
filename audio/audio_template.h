@@ -148,6 +148,10 @@ static int glue (audio_pcm_sw_alloc_resources_, TYPE) (SW *sw)
 
 #ifdef DAC
     sw->rate = st_rate_start(sw->info.freq, hw->info.freq);
+    if (hw->trimmed) {
+        st_rate_set_out_mhz(sw->rate, sw->info.freq,
+                            (int64_t)hw->info.freq * 1000 - hw->trim_mhz);
+    }
 #else
     sw->rate = st_rate_start(hw->info.freq, sw->info.freq);
 #endif
@@ -320,6 +324,11 @@ static HW *glue(audio_pcm_hw_add_new_, TYPE)(AudioMixengBackend *s,
     }
 
     glue(audio_pcm_hw_alloc_resources_, TYPE)(hw);
+#ifdef DAC
+    if (!hw->trim.freq) {
+        audio_trim_init_waiting(&hw->trim, hw->info.freq);
+    }
+#endif
 
     QLIST_INSERT_HEAD (&s->glue (hw_head_, TYPE), hw, entries);
     glue (s->nb_hw_voices_, TYPE) -= 1;
@@ -442,7 +451,6 @@ static SW *glue(audio_pcm_create_voice_pair_, TYPE)(
 
     hw = glue(audio_pcm_hw_add_, TYPE)(s, &hw_as);
     if (!hw) {
-        error_report("audio: Could not create a backend for voice '%s'", sw_name);
         goto err1;
     }
 
@@ -496,6 +504,8 @@ static SW *glue(audio_mixeng_backend_open_, TYPE) (
     AudioMixengBackend *s = AUDIO_MIXENG_BACKEND(be);
     AudioMixengBackendClass *k;
     AudiodevPerDirectionOptions *pdo;
+    bool has_volume = sw && sw->has_volume;
+    Volume volume = has_volume ? sw->volume : (Volume) { 0 };
 
     k = AUDIO_MIXENG_BACKEND_GET_CLASS(s);
     pdo = glue(audio_get_pdo_, TYPE)(s->dev);
@@ -512,9 +522,10 @@ static SW *glue(audio_mixeng_backend_open_, TYPE) (
         goto fail;
     }
 
-    if (!glue(k->init_, TYPE)) {
-        error_report("audio: Can not open `%s' (no host audio driver)", name);
-        goto fail;
+    /* A voice the host's device didn't open for tries it again. */
+    if (sw && sw->s != s) {
+        glue(audio_be_close_, TYPE)(be, sw);
+        sw = NULL;
     }
 
     if (sw && audio_pcm_info_eq (&sw->info, as)) {
@@ -539,13 +550,30 @@ static SW *glue(audio_mixeng_backend_open_, TYPE) (
             goto fail;
         }
     } else {
-        sw = glue(audio_pcm_create_voice_pair_, TYPE)(s, name, as);
+        if (glue(k->init_, TYPE)) {
+            s->retrying = s->silent_names &&
+                          g_hash_table_contains(s->silent_names, name);
+            sw = glue(audio_pcm_create_voice_pair_, TYPE)(s, name, as);
+            s->retrying = false;
+        }
+#ifdef DAC
+        audio_note_silent(s, name, true, !sw);
+#else
+        audio_note_silent(s, name, false, !sw);
+#endif
+        if (!sw) {
+            sw = glue(audio_pcm_create_voice_pair_, TYPE)(audio_get_silent(s),
+                                                          name, as);
+        }
         if (!sw) {
             return NULL;
         }
     }
 
     sw->vol = nominal_volume;
+    if (has_volume) {
+        glue(audio_mixeng_backend_set_volume_, TYPE)(be, sw, &volume);
+    }
     sw->callback.fn = callback_fn;
     sw->callback.opaque = callback_opaque;
 

@@ -193,7 +193,17 @@ static const USBDescIface desc_iface_tablet2 = {
             .bEndpointAddress      = USB_DIR_IN | 0x01,
             .bmAttributes          = USB_ENDPOINT_XFER_INT,
             .wMaxPacketSize        = 8,
-            .bInterval             = 4, /* 2 ^ (4-1) * 125 usecs = 1 ms */
+            /*
+             * 2 ^ (5-1) * 125 usecs = 2 ms. A mouse of 1000 reports a second
+             * has one for each read, and each costs a macOS guest 26 exits
+             * and work on several vCPUs: a scene that keeps all eight vCPUs
+             * busy, at 60 frames a second with no mouse, ran at 52 to 54 read
+             * each 1 ms, and at 60 in four of five runs read each 2 ms. Each
+             * 4 ms gave no more frames, and later clicks. Between two reads
+             * the queue joins moves and keeps each press and release
+             * (hw/input/hid.c).
+             */
+            .bInterval             = 5,
         },
     },
 };
@@ -215,7 +225,7 @@ static const USBDescIface desc_iface_keyboard = {
                 0x00,          /*  u8  country_code */
                 0x01,          /*  u8  num_descriptors */
                 USB_DT_REPORT, /*  u8  type: Report */
-                0x3f, 0,       /*  u16 len */
+                0x40, 0,       /*  u16 len */
             },
         },
     },
@@ -246,7 +256,7 @@ static const USBDescIface desc_iface_keyboard2 = {
                 0x00,          /*  u8  country_code */
                 0x01,          /*  u8  num_descriptors */
                 USB_DT_REPORT, /*  u8  type: Report */
-                0x3f, 0,       /*  u16 len */
+                0x40, 0,       /*  u16 len */
             },
         },
     },
@@ -550,7 +560,8 @@ static const uint8_t qemu_keyboard_hid_report_descriptor[] = {
     0x95, 0x06,		/*   Report Count (6) */
     0x75, 0x08,		/*   Report Size (8) */
     0x15, 0x00,		/*   Logical Minimum (0) */
-    0x25, 0xff,		/*   Logical Maximum (255) */
+    /* two bytes: an item's value is signed, and one byte 0xff is -1 */
+    0x26, 0xff, 0x00,	/*   Logical Maximum (255) */
     0x05, 0x07,		/*   Usage Page (Key Codes) */
     0x19, 0x00,		/*   Usage Minimum (0) */
     0x29, 0xff,		/*   Usage Maximum (255) */
@@ -815,6 +826,7 @@ static const TypeInfo usb_tablet_info = {
     .name          = "usb-tablet",
     .parent        = TYPE_USB_HID,
     .class_init    = usb_tablet_class_initfn,
+    .secure        = true,
 };
 
 static const Property usb_mouse_properties[] = {
@@ -837,6 +849,7 @@ static const TypeInfo usb_mouse_info = {
     .name          = "usb-mouse",
     .parent        = TYPE_USB_HID,
     .class_init    = usb_mouse_class_initfn,
+    .secure        = true,
 };
 
 static const Property usb_keyboard_properties[] = {
@@ -860,6 +873,7 @@ static const TypeInfo usb_keyboard_info = {
     .name          = "usb-kbd",
     .parent        = TYPE_USB_HID,
     .class_init    = usb_keyboard_class_initfn,
+    .secure        = true,
 };
 
 static void usb_hid_register_types(void)

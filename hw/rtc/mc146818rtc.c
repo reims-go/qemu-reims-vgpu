@@ -69,6 +69,7 @@
 
 static void rtc_set_time(MC146818RtcState *s);
 static void rtc_update_time(MC146818RtcState *s);
+static void rtc_update_time_at(MC146818RtcState *s, uint64_t ns);
 static void rtc_set_cmos(MC146818RtcState *s, const struct tm *tm);
 static inline int rtc_from_bcd(MC146818RtcState *s, int a);
 static uint64_t get_next_alarm(MC146818RtcState *s);
@@ -132,13 +133,7 @@ static void rtc_coalesced_timer(void *opaque)
 
 static uint32_t rtc_periodic_clock_ticks(MC146818RtcState *s)
 {
-    int period_code;
-
-    if (!(s->cmos_data[RTC_REG_B] & REG_B_PIE)) {
-        return 0;
-     }
-
-    period_code = s->cmos_data[RTC_REG_A] & 0x0f;
+    int period_code = s->cmos_data[RTC_REG_A] & 0x0f;
 
     return periodic_period_to_clock(period_code);
 }
@@ -152,6 +147,18 @@ static void periodic_timer_update(MC146818RtcState *s, int64_t current_time,
 {
     uint32_t period;
     int64_t cur_clock, next_irq_clock, lost_clock = 0;
+
+    /*
+     * When the periodic interrupt is disabled the periodic timer only
+     * serves to set the PF flag in register C. Once it has been set
+     * there is nothing to do until the flag is cleared by reading
+     * register C, so keep the timer stopped to avoid useless wakeups.
+     */
+    if (!(s->cmos_data[RTC_REG_B] & REG_B_PIE) &&
+        (s->cmos_data[RTC_REG_C] & REG_C_PF)) {
+        timer_del(s->periodic_timer);
+        return;
+    }
 
     period = rtc_periodic_clock_ticks(s);
     s->period = period;
@@ -176,8 +183,13 @@ static void periodic_timer_update(MC146818RtcState *s, int64_t current_time,
         next_periodic_clock = muldiv64(s->next_periodic_time,
                                 RTC_CLOCK_RATE, NANOSECONDS_PER_SECOND);
         last_periodic_clock = next_periodic_clock - old_period;
-        lost_clock = cur_clock - last_periodic_clock;
-        assert(lost_clock >= 0);
+        /*
+         * The last interrupt is not always behind: a period written while PF
+         * is set and PIE is clear leaves next_periodic_time at the old
+         * period's tick, and the host's clock can be set back. The new period
+         * then begins now.
+         */
+        lost_clock = MAX(cur_clock - last_periodic_clock, 0);
     }
 
     /*
@@ -194,7 +206,8 @@ static void periodic_timer_update(MC146818RtcState *s, int64_t current_time,
      *    to a shorter period, scale up the missing ticks since the
      *    OS handler will treat past delayed ticks as shorter.
      */
-    if (s->lost_tick_policy == LOST_TICK_POLICY_SLEW) {
+    if (s->lost_tick_policy == LOST_TICK_POLICY_SLEW &&
+        (s->cmos_data[RTC_REG_B] & REG_B_PIE)) {
         uint32_t old_irq_coalesced = s->irq_coalesced;
 
         lost_clock += old_irq_coalesced * old_period;
@@ -226,8 +239,8 @@ static void rtc_periodic_timer(void *opaque)
 {
     MC146818RtcState *s = opaque;
 
-    periodic_timer_update(s, s->next_periodic_time, s->period, false);
     s->cmos_data[RTC_REG_C] |= REG_C_PF;
+    periodic_timer_update(s, s->next_periodic_time, s->period, false);
     if (s->cmos_data[RTC_REG_B] & REG_B_PIE) {
         s->cmos_data[RTC_REG_C] |= REG_C_IRQF;
         if (s->lost_tick_policy == LOST_TICK_POLICY_SLEW) {
@@ -455,11 +468,23 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
         case RTC_DAY_OF_MONTH:
         case RTC_MONTH:
         case RTC_YEAR:
-            s->cmos_data[s->cmos_index] = data;
             /* if in set mode, do not update the time */
             if (rtc_running(s)) {
+                /*
+                 * The clock runs on. Its other registers may be as old as the
+                 * last read, and the write does not begin a new second.
+                 */
+                uint64_t ns = get_rtc_ns_since_last_update(s);
+
+                if (ns >= NANOSECONDS_PER_SECOND) {
+                    rtc_update_time_at(s, ns);
+                }
+                s->offset = ns % NANOSECONDS_PER_SECOND;
+                s->cmos_data[s->cmos_index] = data;
                 rtc_set_time(s);
                 check_update_timer(s);
+            } else {
+                s->cmos_data[s->cmos_index] = data;
             }
             break;
         case RTC_REG_A:
@@ -622,18 +647,24 @@ static void rtc_set_cmos(MC146818RtcState *s, const struct tm *tm)
     s->cmos_data[RTC_CENTURY] = rtc_to_bcd(s, year / 100);
 }
 
-static void rtc_update_time(MC146818RtcState *s)
+/* Sets the registers to the date @ns after the last one that was set. */
+static void rtc_update_time_at(MC146818RtcState *s, uint64_t ns)
 {
     struct tm ret;
     time_t guest_sec;
 
-    guest_sec = s->base_rtc + get_rtc_ns_since_last_update(s) / NANOSECONDS_PER_SECOND;
+    guest_sec = s->base_rtc + ns / NANOSECONDS_PER_SECOND;
     gmtime_r(&guest_sec, &ret);
 
     /* Is SET flag of Register B disabled? */
     if ((s->cmos_data[RTC_REG_B] & REG_B_SET) == 0) {
         rtc_set_cmos(s, &ret);
     }
+}
+
+static void rtc_update_time(MC146818RtcState *s)
+{
+    rtc_update_time_at(s, get_rtc_ns_since_last_update(s));
 }
 
 static int update_in_progress(MC146818RtcState *s)
@@ -699,8 +730,15 @@ static uint64_t cmos_ioport_read(void *opaque, hwaddr addr,
             ret = s->cmos_data[s->cmos_index];
             qemu_irq_lower(s->irq);
             s->cmos_data[RTC_REG_C] = 0x00;
+
+            /* Rearm the timers for bits that have been cleared.  */
             if (ret & (REG_C_UF | REG_C_AF)) {
                 check_update_timer(s);
+            }
+
+            if ((ret & REG_C_PF) && !(s->cmos_data[RTC_REG_B] & REG_B_PIE)) {
+                periodic_timer_update(s, qemu_clock_get_ns(rtc_clock),
+                                      s->period, false);
             }
 
             if(s->irq_coalesced &&
@@ -741,12 +779,23 @@ static void rtc_set_date_from_host(ISADevice *dev)
 {
     MC146818RtcState *s = MC146818_RTC(dev);
     struct tm tm;
+    int64_t now;
 
-    qemu_get_timedate(&tm, 0);
+    /* The date and @now must come from the same second. */
+    do {
+        now = qemu_clock_get_ns(rtc_clock);
+        qemu_get_timedate(&tm, 0);
+    } while (qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND !=
+             now / NANOSECONDS_PER_SECOND);
 
     s->base_rtc = mktimegm(&tm);
-    s->last_update = qemu_clock_get_ns(rtc_clock);
-    s->offset = 0;
+    s->last_update = now;
+    /*
+     * The date is in whole seconds. Start as far into its second as the host's
+     * clock is, or the guest's is behind by that much for as long as it runs.
+     * The other clocks do not begin at a second of the host's.
+     */
+    s->offset = rtc_clock == QEMU_CLOCK_HOST ? now % NANOSECONDS_PER_SECOND : 0;
 
     /* set the CMOS date */
     rtc_set_cmos(s, &tm);
@@ -1044,6 +1093,7 @@ static const TypeInfo mc146818rtc_info = {
     .parent        = TYPE_ISA_DEVICE,
     .instance_size = sizeof(MC146818RtcState),
     .class_init    = rtc_class_initfn,
+    .secure        = true,
     .interfaces = (const InterfaceInfo[]) {
         { TYPE_ACPI_DEV_AML_IF },
         { },

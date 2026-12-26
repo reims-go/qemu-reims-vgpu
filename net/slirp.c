@@ -50,6 +50,7 @@
 #include "migration/register.h"
 #include "migration/vmstate.h"
 #include "migration/qemu-file-types.h"
+#include "slirp-hold.h"
 
 static int get_str_sep(char *buf, int buf_size, const char **pp, int sep)
 {
@@ -99,6 +100,7 @@ typedef struct SlirpState {
     gchar *smb_dir;
 #endif
     GSList *fwd;
+    SlirpHold hold;
 } SlirpState;
 
 static struct slirp_config_str *slirp_configs;
@@ -120,16 +122,11 @@ static ssize_t net_slirp_send_packet(const void *pkt, size_t pkt_len,
                                      void *opaque)
 {
     SlirpState *s = opaque;
-    uint8_t min_pkt[ETH_ZLEN];
-    size_t min_pktsz = sizeof(min_pkt);
 
-    if (net_peer_needs_padding(&s->nc)) {
-        if (eth_pad_short_frame(min_pkt, &min_pktsz, pkt, pkt_len)) {
-            pkt = min_pkt;
-            pkt_len = min_pktsz;
-        }
+    if (slirp_hold(&s->hold, pkt, pkt_len,
+                   qemu_clock_get_ms(QEMU_CLOCK_REALTIME))) {
+        return pkt_len;
     }
-
     return qemu_send_packet(&s->nc, pkt, pkt_len);
 }
 
@@ -665,6 +662,9 @@ static int net_slirp_init(NetClientState *peer, const char *model,
     cfg.vnameserver6 = ip6_dns;
     cfg.vdnssearch = dnssearch;
     cfg.vdomainname = vdomainname;
+    s->hold.mask = ntohl(mask.s_addr);
+    s->hold.net = ntohl(net.s_addr) & s->hold.mask;
+    s->hold.dns = ntohl(dns.s_addr);
     s->slirp = slirp_new(&cfg, &slirp_cb, s);
     QTAILQ_INSERT_TAIL(&slirp_stacks, s, entry);
 

@@ -868,6 +868,16 @@ void qemu_system_guest_pvshutdown(void)
 
 void qemu_system_reset_request(ShutdownCause reason)
 {
+    /*
+     * A guest that restarts by itself, as macOS does after its kernel panics,
+     * leaves no other sign of it in the log, nor of who asked. One line for
+     * each reset, whichever vCPU asks for it again before it is done.
+     */
+    if (reason != SHUTDOWN_CAUSE_SUBSYSTEM_RESET &&
+        !qatomic_read(&reset_requested) && !qatomic_read(&shutdown_requested)) {
+        info_report("VM reset asked for: %s", ShutdownCause_str(reason));
+    }
+
     if (reboot_action == REBOOT_ACTION_SHUTDOWN &&
         reason != SHUTDOWN_CAUSE_SUBSYSTEM_RESET) {
         shutdown_requested = reason;
@@ -1015,6 +1025,56 @@ void qemu_system_debug_request(void)
     qemu_notify_event();
 }
 
+/*
+ * How long a shutdown asked for while a VM is saved waits once the save is
+ * whole, in ms: who asked for the save (reims-ctl's suspend, over QMP) reads
+ * that it is, and ends QEMU with a quit, well within this.
+ */
+#define SAVED_WAITS_MS 10000
+
+static void shutdown_look_again(void *opaque)
+{
+    qemu_notify_event();
+}
+
+/*
+ * Whether a shutdown asked for waits. While a migration runs, a VM's save to a
+ * file among them, one ends nothing: QEMU's exit would drop the save, and what
+ * the guest had not written to its disk with it. It waits for the migration's
+ * end: where that fails or is cancelled it is carried out then, and where the
+ * save is whole QEMU stays up to SAVED_WAITS_MS longer for the quit of who
+ * asked for it. QMP's quit waits for nothing: its client chose it.
+ */
+static bool shutdown_waits_for_save(ShutdownCause cause)
+{
+    static QEMUTimer *look;
+    static int64_t saved_at;
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+    if (cause == SHUTDOWN_CAUSE_HOST_QMP_QUIT) {
+        return false;
+    }
+    if (migration_is_running()) {
+        saved_at = 0;
+    } else if (runstate_check(RUN_STATE_POSTMIGRATE)) {
+        if (!saved_at) {
+            saved_at = now;
+        }
+        if (now - saved_at >= SAVED_WAITS_MS) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if (!look) {
+        look = timer_new_ms(QEMU_CLOCK_REALTIME, shutdown_look_again, NULL);
+    }
+    if (!timer_pending(look)) {
+        timer_mod(look, now + 500);
+    }
+    return true;
+}
+
 static bool main_loop_should_exit(int *status)
 {
     RunState r;
@@ -1026,8 +1086,9 @@ static bool main_loop_should_exit(int *status)
     if (qemu_suspend_requested()) {
         qemu_system_suspend();
     }
-    request = qemu_shutdown_requested();
-    if (request) {
+    request = qemu_shutdown_requested_get();
+    if (request && !shutdown_waits_for_save(request)) {
+        request = qemu_shutdown_requested();
         qemu_kill_report();
         qemu_system_shutdown(request);
         if (shutdown_action == SHUTDOWN_ACTION_PAUSE) {
@@ -1089,6 +1150,35 @@ int qemu_main_loop(void)
      * (qemu_thread_create's).
      */
     qemu_thread_ask_wake_slice("main-loop", &slice_logged);
+#endif
+#ifdef CONFIG_DARWIN
+    /*
+     * reims-vgpu: under HVF each interrupt of a device that raises it
+     * by a BH is delivered here, so the main loop runs at the QoS the
+     * HVF vCPU threads ask for (hvf_cpu_thread_fn's), above a host
+     * build's default. A main thread macOS runs higher, as it does the
+     * one of an application, keeps its own. The threads QEMU makes
+     * start at the default QoS whatever their creator's.
+     */
+    if (qos_class_self() < QOS_CLASS_USER_INITIATED) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    }
+#endif
+#ifdef CONFIG_WIN32
+    /*
+     * reims-vgpu: Windows leaves a thread that woke behind the running ones
+     * of its priority for as long as their turn lasts, up to 50 ms beside
+     * threads that work in bursts on every processor, and the audio timer,
+     * due every 10 ms, and the devices' callbacks run here. One step up, the
+     * main loop runs as it wakes. It asks once the machine is made; the
+     * threads QEMU makes start at the normal priority whatever their
+     * creator's.
+     */
+    if (GetThreadPriority(GetCurrentThread()) < THREAD_PRIORITY_ABOVE_NORMAL &&
+        !SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
+        warn_report("Windows refused the main loop a higher priority "
+                    "(error %lu)", (unsigned long)GetLastError());
+    }
 #endif
 
     while (!main_loop_should_exit(&status)) {

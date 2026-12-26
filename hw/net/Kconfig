@@ -163,7 +163,7 @@ config CAN_FLEXCAN
     depends on IMX_CCM
     select CAN_BUS
 
-config REIMS_WLAN_PCI
+config REIMS_WLAN
     bool
     depends on REIMS_GRAPHICS && PCI && MSI_NONBROKEN
     default y if PCI_DEVICES

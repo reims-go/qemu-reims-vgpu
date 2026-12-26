@@ -573,14 +573,7 @@ void multifd_send_shutdown(void)
 {
     int i;
 
-    if (!migrate_multifd()) {
-        return;
-    }
-
-    /* The transport can exist before a migration setup notifier succeeds. */
-    if (!multifd_send_state) {
-        file_cleanup_outgoing_migration();
-        socket_cleanup_outgoing_migration();
+    if (!migrate_multifd() || !multifd_send_state) {
         return;
     }
 

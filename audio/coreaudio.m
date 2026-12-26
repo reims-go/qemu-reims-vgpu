@@ -23,15 +23,17 @@
  */
 
 #include "qemu/osdep.h"
+#include <AVFoundation/AVFoundation.h>
+#include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
-#include <pthread.h>            /* pthread_X */
 
-#include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/error-report.h"
 #include "qemu/audio.h"
 #include "qom/object.h"
 #include "audio_int.h"
+#include "coreaudio-voice.h"
+#include "trace.h"
 
 #define TYPE_AUDIO_COREAUDIO "audio-coreaudio"
 OBJECT_DECLARE_SIMPLE_TYPE(AudioCoreaudio, AUDIO_COREAUDIO)
@@ -40,614 +42,497 @@ struct AudioCoreaudio {
     AudioMixengBackend parent_obj;
 };
 
+/* What an audio queue records into, 10 ms each: 80 ms for its own thread. */
+#define COREAUDIO_IN_BUFFERS 8
+
 typedef struct coreaudioVoiceOut {
     HWVoiceOut hw;
-    pthread_mutex_t buf_mutex;
-    AudioDeviceID device_id;
-    int frame_size_setting;
-    uint32_t buffer_count;
-    UInt32 device_frame_size;
-    AudioDeviceIOProcID ioprocid;
-    bool enabled;
+    CoreaudioVoice *v;
 } CoreaudioVoiceOut;
 
-static const AudioObjectPropertyAddress voice_out_addr = {
-    kAudioHardwarePropertyDefaultOutputDevice,
-    kAudioObjectPropertyScopeGlobal,
-    kAudioObjectPropertyElementMain
-};
-
-static OSStatus coreaudio_get_voice_out(AudioDeviceID *id)
-{
-    UInt32 size = sizeof(*id);
-
-    return AudioObjectGetPropertyData(kAudioObjectSystemObject,
-                                      &voice_out_addr,
-                                      0,
-                                      NULL,
-                                      &size,
-                                      id);
-}
-
-static OSStatus coreaudio_get_out_framesizerange(AudioDeviceID id,
-                                                 AudioValueRange *framerange)
-{
-    UInt32 size = sizeof(*framerange);
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyBufferFrameSizeRange,
-        kAudioDevicePropertyScopeOutput,
-        kAudioObjectPropertyElementMain
-    };
-
-    return AudioObjectGetPropertyData(id,
-                                      &addr,
-                                      0,
-                                      NULL,
-                                      &size,
-                                      framerange);
-}
-
-static OSStatus coreaudio_get_out_framesize(AudioDeviceID id, UInt32 *framesize)
-{
-    UInt32 size = sizeof(*framesize);
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyBufferFrameSize,
-        kAudioDevicePropertyScopeOutput,
-        kAudioObjectPropertyElementMain
-    };
-
-    return AudioObjectGetPropertyData(id,
-                                      &addr,
-                                      0,
-                                      NULL,
-                                      &size,
-                                      framesize);
-}
-
-static OSStatus coreaudio_set_out_framesize(AudioDeviceID id, UInt32 *framesize)
-{
-    UInt32 size = sizeof(*framesize);
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyBufferFrameSize,
-        kAudioDevicePropertyScopeOutput,
-        kAudioObjectPropertyElementMain
-    };
-
-    return AudioObjectSetPropertyData(id,
-                                      &addr,
-                                      0,
-                                      NULL,
-                                      size,
-                                      framesize);
-}
-
-static OSStatus coreaudio_set_out_streamformat(AudioDeviceID id,
-                                               AudioStreamBasicDescription *d)
-{
-    UInt32 size = sizeof(*d);
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyStreamFormat,
-        kAudioDevicePropertyScopeOutput,
-        kAudioObjectPropertyElementMain
-    };
-
-    return AudioObjectSetPropertyData(id,
-                                      &addr,
-                                      0,
-                                      NULL,
-                                      size,
-                                      d);
-}
-
-static OSStatus coreaudio_get_out_isrunning(AudioDeviceID id, UInt32 *result)
-{
-    UInt32 size = sizeof(*result);
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyDeviceIsRunning,
-        kAudioDevicePropertyScopeOutput,
-        kAudioObjectPropertyElementMain
-    };
-
-    return AudioObjectGetPropertyData(id,
-                                      &addr,
-                                      0,
-                                      NULL,
-                                      &size,
-                                      result);
-}
-
-static void coreaudio_logstatus(OSStatus status)
-{
-    const char *str = "BUG";
-
-    switch (status) {
-    case kAudioHardwareNoError:
-        str = "kAudioHardwareNoError";
-        break;
-
-    case kAudioHardwareNotRunningError:
-        str = "kAudioHardwareNotRunningError";
-        break;
-
-    case kAudioHardwareUnspecifiedError:
-        str = "kAudioHardwareUnspecifiedError";
-        break;
-
-    case kAudioHardwareUnknownPropertyError:
-        str = "kAudioHardwareUnknownPropertyError";
-        break;
-
-    case kAudioHardwareBadPropertySizeError:
-        str = "kAudioHardwareBadPropertySizeError";
-        break;
-
-    case kAudioHardwareIllegalOperationError:
-        str = "kAudioHardwareIllegalOperationError";
-        break;
-
-    case kAudioHardwareBadDeviceError:
-        str = "kAudioHardwareBadDeviceError";
-        break;
-
-    case kAudioHardwareBadStreamError:
-        str = "kAudioHardwareBadStreamError";
-        break;
-
-    case kAudioHardwareUnsupportedOperationError:
-        str = "kAudioHardwareUnsupportedOperationError";
-        break;
-
-    case kAudioDeviceUnsupportedFormatError:
-        str = "kAudioDeviceUnsupportedFormatError";
-        break;
-
-    case kAudioDevicePermissionsError:
-        str = "kAudioDevicePermissionsError";
-        break;
-
-    default:
-        error_printf(" Reason: status code %" PRId32, (int32_t)status);
-        return;
-    }
-
-    error_printf(" Reason: %s", str);
-}
-
-static void G_GNUC_PRINTF(2, 3) coreaudio_logerr(OSStatus status,
-                                                const char *fmt, ...)
-{
-    va_list ap;
-
-    error_printf("coreaudio: ");
-    va_start(ap, fmt);
-    error_vprintf(fmt, ap);
-    va_end(ap);
-    coreaudio_logstatus(status);
-    error_printf("\n");
-}
-
-static void G_GNUC_PRINTF(3, 4) coreaudio_logerr2(OSStatus status,
-                                                  const char *typ,
-                                                  const char *fmt, ...)
-{
-    va_list ap;
-
-    error_printf("coreaudio: Could not initialize %s: ", typ);
-    va_start(ap, fmt);
-    error_vprintf(fmt, ap);
-    va_end(ap);
-    coreaudio_logstatus(status);
-    error_printf("\n");
-}
-
-#define coreaudio_playback_logerr(status, ...) \
-    coreaudio_logerr2(status, "playback", __VA_ARGS__)
-
-static int coreaudio_voice_out_buf_lock(CoreaudioVoiceOut *core,
-                                        const char *fn_name)
-{
-    int err;
-
-    err = pthread_mutex_lock(&core->buf_mutex);
-    if (err) {
-        error_report("coreaudio: Could not lock voice for %s: %s",
-                     fn_name, strerror(err));
-        return -1;
-    }
-    return 0;
-}
-
-static int coreaudio_voice_out_buf_unlock(CoreaudioVoiceOut *core,
-                                          const char *fn_name)
-{
-    int err;
-
-    err = pthread_mutex_unlock(&core->buf_mutex);
-    if (err) {
-        error_report("coreaudio: Could not unlock voice for %s: %s",
-                     fn_name, strerror(err));
-        return -1;
-    }
-    return 0;
-}
-
-#define COREAUDIO_WRAPPER_FUNC(name, ret_type, args_decl, args)       \
-    static ret_type glue(coreaudio_, name)args_decl                   \
-    {                                                                 \
-        CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;            \
-        ret_type ret;                                                 \
-                                                                      \
-        if (coreaudio_voice_out_buf_lock(core, "coreaudio_" #name)) { \
-            return 0;                                                 \
-        }                                                             \
-                                                                      \
-        ret = glue(audio_generic_, name)args;                         \
-                                                                      \
-        coreaudio_voice_out_buf_unlock(core, "coreaudio_" #name);     \
-        return ret;                                                   \
-    }
-COREAUDIO_WRAPPER_FUNC(buffer_get_free, size_t, (HWVoiceOut *hw), (hw))
-COREAUDIO_WRAPPER_FUNC(get_buffer_out, void *, (HWVoiceOut *hw, size_t *size),
-                       (hw, size))
-COREAUDIO_WRAPPER_FUNC(put_buffer_out, size_t,
-                       (HWVoiceOut *hw, void *buf, size_t size),
-                       (hw, buf, size))
-COREAUDIO_WRAPPER_FUNC(write, size_t, (HWVoiceOut *hw, void *buf, size_t size),
-                       (hw, buf, size))
-#undef COREAUDIO_WRAPPER_FUNC
+typedef struct coreaudioVoiceIn {
+    HWVoiceIn hw;
+    CoreaudioVoice *v;
+} CoreaudioVoiceIn;
 
 /*
- * callback to feed audiooutput buffer. called without BQL.
- * allowed to lock "buf_mutex", but disallowed to have any other locks.
+ * Every call to CoreAudio runs on its side's queue, one after the other, as
+ * each waits for the Mac's audio service, and starting a Bluetooth device takes
+ * a second or more. QEMU's threads never wait for it. The voices are the
+ * queue's too. The sides wait apart: opening the microphone waits for the
+ * person whom macOS asks whether QEMU may use it, and the guest's sound plays
+ * on meanwhile.
  */
-static OSStatus out_device_ioproc(
-    AudioDeviceID inDevice,
-    const AudioTimeStamp *inNow,
-    const AudioBufferList *inInputData,
-    const AudioTimeStamp *inInputTime,
-    AudioBufferList *outOutputData,
-    const AudioTimeStamp *inOutputTime,
-    void *hwptr)
+typedef struct CoreaudioSide {
+    const char *name;
+    AudioObjectPropertySelector device;
+    const char *without;
+    dispatch_once_t once;
+    dispatch_queue_t queue;
+    QTAILQ_HEAD(, CoreaudioVoice) voices;
+    /* The reason for having no device that was last said, 0 once one opened. */
+    const char *said;
+} CoreaudioSide;
+
+static CoreaudioSide playback = {
+    .name = "qemu.coreaudio",
+    .device = kAudioHardwarePropertyDefaultOutputDevice,
+    .without = "the guest's sound is dropped until the Mac has an output "
+               "device that plays it",
+    .voices = QTAILQ_HEAD_INITIALIZER(playback.voices),
+};
+static CoreaudioSide recording = {
+    .name = "qemu.coreaudio.in",
+    .device = kAudioHardwarePropertyDefaultInputDevice,
+    .without = "the guest records silence until the Mac has an input device "
+               "that records",
+    .voices = QTAILQ_HEAD_INITIALIZER(recording.voices),
+};
+
+static CoreaudioSide *side_of(CoreaudioVoice *v)
 {
-    UInt32 frame_size, pending_frames;
-    void *out = outOutputData->mBuffers[0].mData;
-    HWVoiceOut *hw = hwptr;
-    CoreaudioVoiceOut *core = hwptr;
-    size_t len;
-
-    if (coreaudio_voice_out_buf_lock(core, "out_device_ioproc")) {
-        inInputTime = 0;
-        return 0;
-    }
-
-    if (inDevice != core->device_id) {
-        coreaudio_voice_out_buf_unlock(core, "out_device_ioproc(old device)");
-        return 0;
-    }
-
-    frame_size = core->device_frame_size;
-    pending_frames = hw->pending_emul / hw->info.bytes_per_frame;
-
-    /* if there are not enough samples, set signal and return */
-    if (pending_frames < frame_size) {
-        inInputTime = 0;
-        coreaudio_voice_out_buf_unlock(core, "out_device_ioproc(empty)");
-        return 0;
-    }
-
-    len = frame_size * hw->info.bytes_per_frame;
-    while (len) {
-        size_t write_len, start;
-
-        start = audio_ring_posb(hw->pos_emul, hw->pending_emul, hw->size_emul);
-        assert(start < hw->size_emul);
-
-        write_len = MIN(MIN(hw->pending_emul, len),
-                        hw->size_emul - start);
-
-        memcpy(out, hw->buf_emul + start, write_len);
-        hw->pending_emul -= write_len;
-        len -= write_len;
-        out += write_len;
-    }
-
-    coreaudio_voice_out_buf_unlock(core, "out_device_ioproc");
-    return 0;
+    return v->input ? &recording : &playback;
 }
 
-static OSStatus init_out_device(CoreaudioVoiceOut *core)
+static int64_t now_ns(void)
 {
-    AudioDeviceID device_id;
-    AudioDeviceIOProcID ioprocid;
-    AudioValueRange value_range;
-    OSStatus status;
-    UInt32 device_frame_size;
+    return qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+}
 
-    AudioStreamBasicDescription stream_basic_description = {
-        .mBitsPerChannel = audio_format_bits(core->hw.info.af),
-        .mBytesPerFrame = core->hw.info.bytes_per_frame,
-        .mBytesPerPacket = core->hw.info.bytes_per_frame,
-        .mChannelsPerFrame = core->hw.info.nchannels,
-        .mFormatFlags = kLinearPCMFormatFlagIsFloat,
-        .mFormatID = kAudioFormatLinearPCM,
-        .mFramesPerPacket = 1,
-        .mSampleRate = core->hw.info.freq
+/* Whether @status is none: say once why the voice has no device. */
+static bool coreaudio_ok(CoreaudioVoice *v, OSStatus status, const char *what)
+{
+    CoreaudioSide *side = side_of(v);
+
+    if (status == noErr) {
+        return true;
+    }
+    if (side->said != what) {
+        side->said = what;
+        warn_report("coreaudio: %s failed (%d): %s", what, (int)status,
+                    side->without);
+    }
+    return false;
+}
+
+/* The Mac's default device of the voice's side; false where it has none. */
+static bool coreaudio_default(CoreaudioVoice *v, AudioDeviceID *device)
+{
+    const AudioObjectPropertyAddress address = {
+        side_of(v)->device,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
     };
+    UInt32 size = sizeof(*device);
 
-    status = coreaudio_get_voice_out(&device_id);
-    if (status != kAudioHardwareNoError) {
-        coreaudio_playback_logerr(status,
-                                  "Could not get default output device");
-        return status;
-    }
-    if (device_id == kAudioDeviceUnknown) {
-        error_report("coreaudio: Could not initialize playback: "
-                     "Unknown audio device");
-        return status;
-    }
-
-    /* get minimum and maximum buffer frame sizes */
-    status = coreaudio_get_out_framesizerange(device_id, &value_range);
-    if (status == kAudioHardwareBadObjectError) {
-        return 0;
-    }
-    if (status != kAudioHardwareNoError) {
-        coreaudio_playback_logerr(status,
-                                  "Could not get device buffer frame range");
-        return status;
-    }
-
-    if (value_range.mMinimum > core->frame_size_setting) {
-        device_frame_size = value_range.mMinimum;
-        warn_report("coreaudio: Upsizing buffer frames to %f",
-                    value_range.mMinimum);
-    } else if (value_range.mMaximum < core->frame_size_setting) {
-        device_frame_size = value_range.mMaximum;
-        warn_report("coreaudio: Downsizing buffer frames to %f",
-                    value_range.mMaximum);
-    } else {
-        device_frame_size = core->frame_size_setting;
-    }
-
-    /* set Buffer Frame Size */
-    status = coreaudio_set_out_framesize(device_id, &device_frame_size);
-    if (status == kAudioHardwareBadObjectError) {
-        return 0;
-    }
-    if (status != kAudioHardwareNoError) {
-        coreaudio_playback_logerr(status,
-                                  "Could not set device buffer frame size %" PRIu32,
-                                  (uint32_t)device_frame_size);
-        return status;
-    }
-
-    /* get Buffer Frame Size */
-    status = coreaudio_get_out_framesize(device_id, &device_frame_size);
-    if (status == kAudioHardwareBadObjectError) {
-        return 0;
-    }
-    if (status != kAudioHardwareNoError) {
-        coreaudio_playback_logerr(status,
-                                  "Could not get device buffer frame size");
-        return status;
-    }
-
-    /* set Samplerate */
-    status = coreaudio_set_out_streamformat(device_id,
-                                            &stream_basic_description);
-    if (status == kAudioHardwareBadObjectError) {
-        return 0;
-    }
-    if (status != kAudioHardwareNoError) {
-        coreaudio_playback_logerr(status,
-                                  "Could not set samplerate %lf",
-                                  stream_basic_description.mSampleRate);
-        return status;
-    }
-
-    /*
-     * set Callback.
-     *
-     * On macOS 11.3.1, Core Audio calls AudioDeviceIOProc after calling an
-     * internal function named HALB_Mutex::Lock(), which locks a mutex in
-     * HALB_IOThread::Entry(void*). HALB_Mutex::Lock() is also called in
-     * AudioObjectGetPropertyData, which is called by coreaudio driver.
-     * Therefore, the specified callback must be designed to avoid a deadlock
-     * with the callers of AudioObjectGetPropertyData.
-     */
-    ioprocid = NULL;
-    status = AudioDeviceCreateIOProcID(device_id,
-                                       out_device_ioproc,
-                                       &core->hw,
-                                       &ioprocid);
-    if (status == kAudioHardwareBadDeviceError) {
-        return 0;
-    }
-    if (status != kAudioHardwareNoError || ioprocid == NULL) {
-        coreaudio_playback_logerr(status, "Could not set IOProc");
-        return status;
-    }
-
-    core->device_id = device_id;
-    core->device_frame_size = device_frame_size;
-    core->hw.samples = core->buffer_count * core->device_frame_size;
-    audio_generic_initialize_buffer_out(&core->hw);
-    core->ioprocid = ioprocid;
-
-    return 0;
+    *device = kAudioDeviceUnknown;
+    return coreaudio_ok(v, AudioObjectGetPropertyData(kAudioObjectSystemObject,
+                                                      &address, 0, NULL, &size,
+                                                      device),
+                        "finding the default device") &&
+        coreaudio_ok(v, *device == kAudioDeviceUnknown ?
+                     kAudioHardwareBadDeviceError : noErr,
+                     "finding a default device");
 }
 
-static void fini_out_device(CoreaudioVoiceOut *core)
+static AudioStreamBasicDescription coreaudio_format(CoreaudioVoice *v)
 {
-    OSStatus status;
-    UInt32 isrunning;
-
-    /* stop playback */
-    status = coreaudio_get_out_isrunning(core->device_id, &isrunning);
-    if (status != kAudioHardwareBadObjectError) {
-        if (status != kAudioHardwareNoError) {
-            coreaudio_logerr(status,
-                             "Could not determine whether device is playing");
-        }
-
-        if (isrunning) {
-            status = AudioDeviceStop(core->device_id, core->ioprocid);
-            if (status != kAudioHardwareBadDeviceError && status != kAudioHardwareNoError) {
-                coreaudio_logerr(status, "Could not stop playback");
-            }
-        }
-    }
-
-    /* remove callback */
-    status = AudioDeviceDestroyIOProcID(core->device_id,
-                                        core->ioprocid);
-    if (status != kAudioHardwareBadDeviceError && status != kAudioHardwareNoError) {
-        coreaudio_logerr(status, "Could not remove IOProc");
-    }
-    core->device_id = kAudioDeviceUnknown;
+    return (AudioStreamBasicDescription) {
+        .mSampleRate = v->freq,
+        .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
+        .mBytesPerPacket = v->frame_size,
+        .mFramesPerPacket = 1,
+        .mBytesPerFrame = v->frame_size,
+        .mChannelsPerFrame = v->channels,
+        .mBitsPerChannel = 32,
+    };
 }
 
-static void update_out_device_playback_state(CoreaudioVoiceOut *core)
+/* The device's own thread takes the voice's audio. */
+static OSStatus coreaudio_render(void *opaque,
+                                 AudioUnitRenderActionFlags *flags,
+                                 const AudioTimeStamp *time, UInt32 bus,
+                                 UInt32 frames, AudioBufferList *data)
 {
-    OSStatus status;
-    UInt32 isrunning;
+    CoreaudioVoice *v = opaque;
 
-    status = coreaudio_get_out_isrunning(core->device_id, &isrunning);
-    if (status != kAudioHardwareNoError) {
-        if (status != kAudioHardwareBadObjectError) {
-            coreaudio_logerr(status,
-                             "Could not determine whether device is playing");
-        }
+    coreaudio_voice_play(v, data->mBuffers[0].mData,
+                         MIN(frames,
+                             data->mBuffers[0].mDataByteSize / v->frame_size),
+                         now_ns());
+    return noErr;
+}
 
-        return;
+static OSStatus coreaudio_set(CoreaudioVoice *v, AudioUnitPropertyID id,
+                              AudioUnitScope scope, const void *value,
+                              UInt32 size)
+{
+    return AudioUnitSetProperty(v->unit, id, scope, 0, value, size);
+}
+
+/*
+ * The output unit converts the voice's rate and channels to the device's, so
+ * the device keeps its own, for the Mac's other programs.
+ */
+static bool coreaudio_open_device(CoreaudioVoice *v)
+{
+    static const AudioComponentDescription output = {
+        .componentType = kAudioUnitType_Output,
+        .componentSubType = kAudioUnitSubType_HALOutput,
+        .componentManufacturer = kAudioUnitManufacturer_Apple,
+    };
+    const AudioStreamBasicDescription format = coreaudio_format(v);
+    const AURenderCallbackStruct render = { coreaudio_render, v };
+    AudioDeviceID device;
+    AudioUnit unit = NULL;
+    int64_t begin = now_ns();
+    bool ok;
+
+    ok = coreaudio_default(v, &device) &&
+        coreaudio_ok(v, AudioComponentInstanceNew(
+                            AudioComponentFindNext(NULL, &output), &unit),
+                     "making the output unit");
+    v->unit = unit;
+    ok = ok &&
+        coreaudio_ok(v,
+                     coreaudio_set(v, kAudioOutputUnitProperty_CurrentDevice,
+                                   kAudioUnitScope_Global, &device,
+                                   sizeof(device)),
+                     "taking the output device") &&
+        coreaudio_ok(v,
+                     coreaudio_set(v, kAudioUnitProperty_StreamFormat,
+                                   kAudioUnitScope_Input, &format,
+                                   sizeof(format)),
+                     "setting the sound's format") &&
+        coreaudio_ok(v,
+                     coreaudio_set(v, kAudioUnitProperty_SetRenderCallback,
+                                   kAudioUnitScope_Input, &render,
+                                   sizeof(render)),
+                     "setting the output's source") &&
+        coreaudio_ok(v, AudioUnitInitialize(unit), "opening the output device");
+    trace_coreaudio_open(v, ok, device, v->freq, v->channels,
+                         (now_ns() - begin) / SCALE_US);
+    if (!ok && unit) {
+        AudioComponentInstanceDispose(unit);
+        v->unit = NULL;
     }
+    return ok;
+}
 
-    if (core->enabled) {
-        /* start playback */
-        if (!isrunning) {
-            status = AudioDeviceStart(core->device_id, core->ioprocid);
-            if (status != kAudioHardwareBadDeviceError && status != kAudioHardwareNoError) {
-                coreaudio_logerr(status, "Could not resume playback");
-            }
-        }
-    } else {
-        /* stop playback */
-        if (isrunning) {
-            status = AudioDeviceStop(core->device_id,
-                                     core->ioprocid);
-            if (status != kAudioHardwareBadDeviceError && status != kAudioHardwareNoError) {
-                coreaudio_logerr(status, "Could not pause playback");
-            }
-        }
+static bool coreaudio_start_device(CoreaudioVoice *v)
+{
+    int64_t begin = now_ns();
+    bool ok = coreaudio_ok(v, AudioOutputUnitStart(v->unit),
+                           "starting the output device");
+
+    trace_coreaudio_start(v, ok, (now_ns() - begin) / SCALE_US);
+    if (ok) {
+        playback.said = NULL;
+    }
+    return ok;
+}
+
+/* A device that is gone answers these with an error, which changes nothing. */
+static void coreaudio_stop_device(CoreaudioVoice *v)
+{
+    int64_t begin = now_ns();
+
+    AudioOutputUnitStop(v->unit);
+    WITH_QEMU_LOCK_GUARD(&v->lock) {
+        trace_coreaudio_stop(v, v->played, v->first_ns / SCALE_US,
+                             (now_ns() - begin) / SCALE_US);
     }
 }
 
-/* called without BQL. */
-static OSStatus handle_voice_out_change(
-    AudioObjectID in_object_id,
-    UInt32 in_number_addresses,
-    const AudioObjectPropertyAddress *in_addresses,
-    void *in_client_data)
+static void coreaudio_close_device(CoreaudioVoice *v)
 {
-    CoreaudioVoiceOut *core = in_client_data;
+    int64_t begin = now_ns();
 
-    bql_lock();
+    AudioUnitUninitialize(v->unit);
+    AudioComponentInstanceDispose(v->unit);
+    v->unit = NULL;
+    trace_coreaudio_close(v, (now_ns() - begin) / SCALE_US);
+}
 
-    if (core->device_id) {
-        fini_out_device(core);
+static const CoreaudioDevice coreaudio_device = {
+    .open = coreaudio_open_device,
+    .start = coreaudio_start_device,
+    .stop = coreaudio_stop_device,
+    .close = coreaudio_close_device,
+};
+
+/* The audio queue's own thread gives what the device recorded. */
+static void coreaudio_recorded(void *opaque, AudioQueueRef from,
+                               AudioQueueBufferRef buffer,
+                               const AudioTimeStamp *time, UInt32 packets,
+                               const AudioStreamPacketDescription *described)
+{
+    CoreaudioVoice *v = opaque;
+
+    coreaudio_voice_record(v, buffer->mAudioData,
+                           buffer->mAudioDataByteSize / v->frame_size,
+                           now_ns());
+    AudioQueueEnqueueBuffer(from, buffer, 0, NULL);
+}
+
+/*
+ * The first of these calls that needs the microphone waits for the person whom
+ * macOS asks. An audio queue converts the device's rate and channels to the
+ * voice's, which an input unit does not.
+ */
+static bool coreaudio_open_microphone(CoreaudioVoice *v)
+{
+    const AudioStreamBasicDescription format = coreaudio_format(v);
+    AudioDeviceID device;
+    AudioQueueRef from = NULL;
+    int64_t begin = now_ns();
+    bool ok;
+    int i;
+
+    ok = coreaudio_default(v, &device) &&
+        coreaudio_ok(v, AudioQueueNewInput(&format, coreaudio_recorded, v,
+                                           NULL, NULL, 0, &from),
+                     "making the input queue");
+    for (i = 0; ok && i < COREAUDIO_IN_BUFFERS; i++) {
+        AudioQueueBufferRef buffer;
+
+        ok = coreaudio_ok(v, AudioQueueAllocateBuffer(
+                                 from, v->freq / 100 * v->frame_size, &buffer),
+                          "making the input's buffers") &&
+            coreaudio_ok(v, AudioQueueEnqueueBuffer(from, buffer, 0, NULL),
+                         "giving the input its buffers");
     }
-
-    init_out_device(core);
-
-    if (core->device_id) {
-        update_out_device_playback_state(core);
+    trace_coreaudio_open(v, ok, device, v->freq, v->channels,
+                         (now_ns() - begin) / SCALE_US);
+    if (!ok && from) {
+        AudioQueueDispose(from, true);
+        from = NULL;
     }
+    v->unit = from;
+    return ok;
+}
 
-    bql_unlock();
-    return 0;
+static bool coreaudio_start_microphone(CoreaudioVoice *v)
+{
+    static const char refused[] = "refused";
+    int64_t begin = now_ns();
+    bool ok = coreaudio_ok(v, AudioQueueStart(v->unit, NULL),
+                           "starting the input device");
+    AVAuthorizationStatus may =
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+
+    trace_coreaudio_start(v, ok, (now_ns() - begin) / SCALE_US);
+    if (may == AVAuthorizationStatusDenied ||
+        may == AVAuthorizationStatusRestricted) {
+        /* The device then runs, and gives silence. */
+        if (recording.said != refused) {
+            recording.said = refused;
+            warn_report("coreaudio: macOS does not let QEMU use the "
+                        "microphone: the guest records silence");
+        }
+    } else if (ok) {
+        recording.said = NULL;
+    }
+    return ok;
+}
+
+static void coreaudio_stop_microphone(CoreaudioVoice *v)
+{
+    int64_t begin = now_ns();
+
+    AudioQueueStop(v->unit, true);
+    WITH_QEMU_LOCK_GUARD(&v->lock) {
+        trace_coreaudio_stop(v, v->played, v->first_ns / SCALE_US,
+                             (now_ns() - begin) / SCALE_US);
+    }
+}
+
+static void coreaudio_close_microphone(CoreaudioVoice *v)
+{
+    int64_t begin = now_ns();
+
+    AudioQueueDispose(v->unit, true);
+    v->unit = NULL;
+    trace_coreaudio_close(v, (now_ns() - begin) / SCALE_US);
+}
+
+static const CoreaudioDevice coreaudio_microphone = {
+    .open = coreaudio_open_microphone,
+    .start = coreaudio_start_microphone,
+    .stop = coreaudio_stop_microphone,
+    .close = coreaudio_close_microphone,
+};
+
+/*
+ * Follow the Mac's default device, and its audio service where that begins
+ * again, for as long as QEMU runs.
+ */
+static void coreaudio_listen(CoreaudioSide *side)
+{
+    const AudioObjectPropertySelector changes[] = {
+        side->device,
+        kAudioHardwarePropertyServiceRestarted,
+    };
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(changes); i++) {
+        AudioObjectPropertyAddress address = {
+            changes[i],
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        OSStatus status = AudioObjectAddPropertyListenerBlock(
+            kAudioObjectSystemObject, &address, side->queue,
+            ^(UInt32 n, const AudioObjectPropertyAddress *changed) {
+                CoreaudioVoice *v;
+
+                QTAILQ_FOREACH(v, &side->voices, next) {
+                    coreaudio_voice_settle(v, true);
+                }
+            });
+
+        if (status != noErr) {
+            warn_report("coreaudio: cannot follow the Mac's default device "
+                        "(%d)", (int)status);
+        }
+    }
+}
+
+/* Give the voice to its side's queue, which is made for the first. */
+static void coreaudio_join(CoreaudioVoice *v)
+{
+    CoreaudioSide *side = side_of(v);
+
+    dispatch_once(&side->once, ^{
+        side->queue = dispatch_queue_create(side->name,
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                                    QOS_CLASS_USER_INITIATED,
+                                                    0));
+        dispatch_async(side->queue, ^{
+            coreaudio_listen(side);
+        });
+    });
+    dispatch_async(side->queue, ^{
+        QTAILQ_INSERT_TAIL(&side->voices, v, next);
+        coreaudio_voice_settle(v, false);
+    });
+}
+
+static void coreaudio_leave(CoreaudioVoice *v)
+{
+    CoreaudioSide *side = side_of(v);
+
+    WITH_QEMU_LOCK_GUARD(&v->lock) {
+        v->closed = true;
+    }
+    dispatch_async(side->queue, ^{
+        coreaudio_voice_settle(v, false);
+        QTAILQ_REMOVE(&side->voices, v, next);
+        coreaudio_voice_free(v);
+    });
+}
+
+static void coreaudio_turn(CoreaudioVoice *v, bool on)
+{
+    coreaudio_voice_enable(v, on, now_ns());
+    trace_coreaudio_enable(v, on, now_ns() / SCALE_US);
+    dispatch_async(side_of(v)->queue, ^{
+        coreaudio_voice_settle(v, false);
+    });
 }
 
 static int coreaudio_init_out(HWVoiceOut *hw, struct audsettings *as)
 {
-    OSStatus status;
     CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
-    int err;
-    Audiodev *dev = hw->s->dev;
-    AudiodevCoreaudioPerDirectionOptions *cpdo = dev->u.coreaudio.out;
-    struct audsettings obt_as;
+    AudiodevCoreaudioPerDirectionOptions *cpdo = hw->s->dev->u.coreaudio.out;
+    struct audsettings obt_as = *as;
 
-    /* create mutex */
-    err = pthread_mutex_init(&core->buf_mutex, NULL);
-    if (err) {
-        error_report("coreaudio: Could not create mutex: %s", strerror(err));
-        return -1;
-    }
+    obt_as.fmt = AUDIO_FORMAT_F32;
+    obt_as.big_endian = HOST_BIG_ENDIAN;
+    audio_pcm_init_info(&hw->info, &obt_as);
 
-    obt_as = *as;
-    as = &obt_as;
-    as->fmt = AUDIO_FORMAT_F32;
-    audio_pcm_init_info(&hw->info, as);
+    hw->samples = audio_buffer_frames(
+        qapi_AudiodevCoreaudioPerDirectionOptions_base(cpdo), &obt_as, 11610) *
+        (cpdo->has_buffer_count ? cpdo->buffer_count : 4);
+    hw->gap_most_us = AUDIO_TRIM_GAP_MOST_US;
 
-    core->frame_size_setting = audio_buffer_frames(
-        qapi_AudiodevCoreaudioPerDirectionOptions_base(cpdo), as, 11610);
-
-    core->buffer_count = cpdo->has_buffer_count ? cpdo->buffer_count : 4;
-
-    status = AudioObjectAddPropertyListener(kAudioObjectSystemObject,
-                                            &voice_out_addr,
-                                            handle_voice_out_change,
-                                            core);
-    if (status != kAudioHardwareNoError) {
-        coreaudio_playback_logerr(status,
-                                  "Could not listen to voice property change");
-        return -1;
-    }
-
-    if (init_out_device(core)) {
-        status = AudioObjectRemovePropertyListener(kAudioObjectSystemObject,
-                                                   &voice_out_addr,
-                                                   handle_voice_out_change,
-                                                   core);
-        if (status != kAudioHardwareNoError) {
-            coreaudio_playback_logerr(status,
-                                      "Could not remove voice property change listener");
-        }
-
-        return -1;
-    }
-
+    core->v = coreaudio_voice_new(&coreaudio_device, hw->info.freq,
+                                  hw->info.nchannels, hw->info.bytes_per_frame,
+                                  hw->samples);
+    coreaudio_join(core->v);
     return 0;
 }
 
-static void coreaudio_fini_out (HWVoiceOut *hw)
+static void coreaudio_fini_out(HWVoiceOut *hw)
 {
-    OSStatus status;
-    int err;
-    CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
-
-    status = AudioObjectRemovePropertyListener(kAudioObjectSystemObject,
-                                               &voice_out_addr,
-                                               handle_voice_out_change,
-                                               core);
-    if (status != kAudioHardwareNoError) {
-        coreaudio_logerr(status, "Could not remove voice property change listener");
-    }
-
-    fini_out_device(core);
-
-    /* destroy mutex */
-    err = pthread_mutex_destroy(&core->buf_mutex);
-    if (err) {
-        error_report("coreaudio: Could not destroy mutex: %s", strerror(err));
-    }
+    coreaudio_leave(((CoreaudioVoiceOut *)hw)->v);
 }
 
 static void coreaudio_enable_out(HWVoiceOut *hw, bool enable)
 {
-    CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
+    coreaudio_turn(((CoreaudioVoiceOut *)hw)->v, enable);
+}
 
-    core->enabled = enable;
-    update_out_device_playback_state(core);
+static size_t coreaudio_buffer_get_free(HWVoiceOut *hw)
+{
+    CoreaudioVoice *v = ((CoreaudioVoiceOut *)hw)->v;
+    size_t room, playing;
+
+    if (coreaudio_voice_free_frames(v, now_ns(), hw->trim.gap_us, &room,
+                                    &playing)) {
+        audio_pcm_hw_held_out(hw, playing);
+    }
+    return room * hw->info.bytes_per_frame;
+}
+
+static size_t coreaudio_write(HWVoiceOut *hw, void *buf, size_t size)
+{
+    CoreaudioVoice *v = ((CoreaudioVoiceOut *)hw)->v;
+
+    return coreaudio_voice_write(v, buf, size / hw->info.bytes_per_frame,
+                                 now_ns()) * hw->info.bytes_per_frame;
+}
+
+/* The microphone is opened once the guest records (coreaudio_voice_settle). */
+static int coreaudio_init_in(HWVoiceIn *hw, struct audsettings *as)
+{
+    CoreaudioVoiceIn *core = (CoreaudioVoiceIn *)hw;
+    AudiodevCoreaudioPerDirectionOptions *cpdo = hw->s->dev->u.coreaudio.in;
+    struct audsettings obt_as = *as;
+
+    obt_as.fmt = AUDIO_FORMAT_F32;
+    obt_as.big_endian = HOST_BIG_ENDIAN;
+    audio_pcm_init_info(&hw->info, &obt_as);
+
+    hw->samples = audio_buffer_frames(
+        qapi_AudiodevCoreaudioPerDirectionOptions_base(cpdo), &obt_as, 11610) *
+        (cpdo->has_buffer_count ? cpdo->buffer_count : 4);
+
+    core->v = coreaudio_voice_new(&coreaudio_microphone, hw->info.freq,
+                                  hw->info.nchannels, hw->info.bytes_per_frame,
+                                  hw->samples);
+    core->v->input = true;
+    coreaudio_join(core->v);
+    return 0;
+}
+
+static void coreaudio_fini_in(HWVoiceIn *hw)
+{
+    coreaudio_leave(((CoreaudioVoiceIn *)hw)->v);
+}
+
+static void coreaudio_enable_in(HWVoiceIn *hw, bool enable)
+{
+    coreaudio_turn(((CoreaudioVoiceIn *)hw)->v, enable);
+}
+
+static size_t coreaudio_read(HWVoiceIn *hw, void *buf, size_t size)
+{
+    CoreaudioVoice *v = ((CoreaudioVoiceIn *)hw)->v;
+
+    return coreaudio_voice_read(v, buf, size / hw->info.bytes_per_frame,
+                                now_ns()) * hw->info.bytes_per_frame;
 }
 
 static void audio_coreaudio_class_init(ObjectClass *klass, const void *data)
@@ -655,21 +540,22 @@ static void audio_coreaudio_class_init(ObjectClass *klass, const void *data)
     AudioMixengBackendClass *k = AUDIO_MIXENG_BACKEND_CLASS(klass);
 
     k->max_voices_out = 1;
-    k->max_voices_in = 0;
+    k->max_voices_in = 1;
     k->voice_size_out = sizeof(CoreaudioVoiceOut);
-    k->voice_size_in = 0;
+    k->voice_size_in = sizeof(CoreaudioVoiceIn);
 
     k->init_out = coreaudio_init_out;
     k->fini_out = coreaudio_fini_out;
-    /* wrapper for audio_generic_write */
     k->write = coreaudio_write;
-    /* wrapper for audio_generic_buffer_get_free */
     k->buffer_get_free = coreaudio_buffer_get_free;
-    /* wrapper for audio_generic_get_buffer_out */
-    k->get_buffer_out = coreaudio_get_buffer_out;
-    /* wrapper for audio_generic_put_buffer_out */
-    k->put_buffer_out = coreaudio_put_buffer_out;
+    k->run_buffer_out = audio_generic_run_buffer_out;
     k->enable_out = coreaudio_enable_out;
+
+    k->init_in = coreaudio_init_in;
+    k->fini_in = coreaudio_fini_in;
+    k->read = coreaudio_read;
+    k->run_buffer_in = audio_generic_run_buffer_in;
+    k->enable_in = coreaudio_enable_in;
 }
 
 static const TypeInfo audio_types[] = {

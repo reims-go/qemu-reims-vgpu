@@ -205,7 +205,8 @@ static HRESULT glue(dsound_open_buffer_, TYPE)(DSOUNDVOICE *ds, bool initial)
 #ifndef DSBTYPE_IN
     ds->buffer_ns = muldiv64(bc.dwBufferBytes / hw->info.bytes_per_frame,
                             NANOSECONDS_PER_SECOND, hw->info.freq);
-    dsound_trim_init(&ds->trim, hw->info.freq);
+    audio_trim_init(&hw->trim, hw->info.freq);
+    hw->trim.keep_max_us = DSOUND_KEEP_MAX_US;
 #endif
     trace_dsound_buffer_bytes(bc.dwBufferBytes, bd.dwBufferBytes);
     return DS_OK;
@@ -308,6 +309,10 @@ static int glue(dsound_init_, TYPE)(HWVOICE *hw, struct audsettings *as)
     struct audsettings obtained;
     HRESULT hr;
 
+#ifndef DSBTYPE_IN
+    /* The trim's filter, made here rather than as its first audio comes. */
+    st_rate_prepare_trim();
+#endif
     if (waveformat_from_audio_settings(&ds->voice.format, as)) {
         return -1;
     }
@@ -320,6 +325,14 @@ static int glue(dsound_init_, TYPE)(HWVOICE *hw, struct audsettings *as)
     hr = glue(dsound_connect_, TYPE)(ds, now, true);
     if (SUCCEEDED(hr)) {
         return 0;
+    }
+    if (hr == DSERR_BADFORMAT && as->fmt != AUDIO_FORMAT_S16) {
+        /* A device that takes no such samples takes 16-bit ones. */
+        struct audsettings s16 = *as;
+
+        glue(dsound_close_, TYPE)(ds);
+        s16.fmt = AUDIO_FORMAT_S16;
+        return glue(dsound_init_, TYPE)(hw, &s16);
     }
     glue(dsound_fail_, TYPE)(ds, hr, now, false);
     if (!dsound_endpoint_error(hr) && hr != DSERR_ALLOCATED &&

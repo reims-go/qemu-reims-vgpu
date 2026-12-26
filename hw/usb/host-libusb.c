@@ -49,11 +49,14 @@
 #include "migration/vmstate.h"
 #include "monitor/monitor.h"
 #include "monitor/hmp.h"
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/thread.h"
+#include "qemu/units.h"
 #include "block/thread-pool.h"
+#include "system/host-wake.h"
 #include "system/runstate.h"
 #include "system/system.h"
 #include "trace.h"
@@ -69,7 +72,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(USBHostDevice, USB_HOST_DEVICE)
 typedef struct USBHostRequest USBHostRequest;
 typedef struct USBHostIsoXfer USBHostIsoXfer;
 typedef struct USBHostIsoRing USBHostIsoRing;
-typedef struct USBHostSetIntf USBHostSetIntf;
+typedef struct USBHostCall USBHostCall;
 typedef struct USBHostDeferred USBHostDeferred;
 
 typedef struct libusb_config_descriptor libusb_config_descriptor;
@@ -83,6 +86,27 @@ struct USBAutoFilter {
     uint32_t vendor_id;
     uint32_t product_id;
 };
+
+/*
+ * A device of the host's, by where it is plugged in, that has the IDs a
+ * USBHostDevice looks for and is not the device it had.
+ */
+typedef struct USBHostTwin {
+    int      bus;
+    int      addr;     /* 0 where not known: any device in that port */
+    char     port[16];
+    int      errcount; /* USB_HOST_TRIES: it is another device for certain */
+    bool     seen;
+} USBHostTwin;
+
+#define USB_HOST_TRIES 3
+
+/* How a USBHostDevice came to be without its device, until it has looked */
+typedef enum USBHostLeft {
+    USB_HOST_LEFT_NO,
+    USB_HOST_LEFT_BEFORE, /* some time before this look */
+    USB_HOST_LEFT_NOW,    /* right before this look */
+} USBHostLeft;
 
 enum USBHostDeviceOptions {
     USB_HOST_OPT_PIPELINE,
@@ -107,6 +131,7 @@ struct USBHostDevice {
     /* state */
     QTAILQ_ENTRY(USBHostDevice)      next;
     int                              seen, errcount;
+    bool                             gone;
     int                              bus_num;
     int                              addr;
     char                             port[16];
@@ -116,6 +141,17 @@ struct USBHostDevice {
     libusb_device_handle             *dh;
     struct libusb_device_descriptor  ddesc;
 
+    /*
+     * Which device it had last, so that it takes no other one with its IDs:
+     * usb_host_pick
+     */
+    bool                             had;
+    USBHostLeft                      left;
+    int                              had_bus;
+    char                             had_port[16];
+    char                             *had_serial; /* NULL: it can't be read */
+    GArray                           *twins;      /* of USBHostTwin */
+
     struct {
         bool                         detached;
         bool                         claimed;
@@ -123,24 +159,31 @@ struct USBHostDevice {
 
     /* bInterval of each endpoint of the current settings, [in][number] */
     uint8_t                          ep_interval[2][USB_MAX_ENDPOINTS + 1];
+    /* packets a burst of each holds, less one: 0 but on SuperSpeed */
+    uint8_t                          ep_burst[2][USB_MAX_ENDPOINTS + 1];
 
     /* callbacks & friends */
     QEMUBH                           *bh_nodev;
     QEMUBH                           *bh_postld;
     bool                             bh_postld_pending;
     Notifier                         exit;
+    Notifier                         wake;
+    QEMUTimer                        *back_timer;
+    int                              back_tries;
 
     /* request queues */
     QTAILQ_HEAD(, USBHostRequest)    requests;
     QTAILQ_HEAD(, USBHostIsoRing)    isorings;
 
-    /* the SET_INTERFACE request a worker thread carries out, if any */
-    USBHostSetIntf                   *setintf;
+    /* the call a worker thread makes on the device, if any */
+    USBHostCall                      *call;
     /*
-     * Set from the start of that request until the submits and cancels that
-     * waited for it have been made, in their order, from deferred.
+     * Set from the start of that call until the submits, cancels and calls
+     * that waited for it have been made, in their order, from deferred.
      */
     bool                             deferring;
+    /* the device is being closed: no call that has not started is made */
+    bool                             closing;
     QSIMPLEQ_HEAD(, USBHostDeferred) deferred;
 };
 
@@ -150,6 +193,11 @@ struct USBHostRequest {
     bool                             in;
     struct libusb_transfer           *xfer;
     unsigned char                    *buffer;
+    /* a data transfer: its bytes, those that moved, and a piece's at most */
+    size_t                           total;
+    size_t                           done;
+    size_t                           piece;
+    bool                             cut; /* no piece follows this one */
     unsigned char                    *cbuf;
     unsigned int                     clen;
     bool                             usb3ep0quirk;
@@ -157,34 +205,59 @@ struct USBHostRequest {
 };
 
 /*
- * libusb_set_interface_alt_setting() is synchronous: the kernel holds the
- * device while it kills the interface's transfers, sends SET_INTERFACE and
- * reconfigures the host controller's endpoints. A worker thread makes the call,
- * so QEMU's main loop and vCPUs keep running; the guest's control transfer
- * completes when the call returns.
+ * The calls of libusb that wait for the device: the host's kernel sends it a
+ * request and waits for the answer, five seconds for a device that does not
+ * answer, and longer for a reset, which tries several times. A worker thread
+ * makes them, so QEMU's main loop and vCPUs keep running; the guest's control
+ * transfer completes when the call returns.
  *
  * Linux's usbfs takes the same lock of the device for each of its ioctls,
  * so the main loop makes none on the device until the call returns: it
  * handles no libusb events, where libusb reaps the completed URBs of every
- * device it has any for (usb_host_events_pause), and the device's submits and
- * cancels wait in its deferred queue (usb_host_submit, usb_host_cancel),
- * which runs in order as the call returns.
+ * device it has any for (usb_host_events_pause), and the device's submits,
+ * cancels and further calls wait in its deferred queue (usb_host_submit,
+ * usb_host_cancel, usb_host_queue_call), which runs in order as the call
+ * returns. The worker has the device's ifs to itself meanwhile.
  */
-struct USBHostSetIntf {
+typedef enum USBHostCallOp {
+    USB_HOST_CALL_RESET,
+    USB_HOST_CALL_SET_CONFIG,
+    USB_HOST_CALL_SET_INTERFACE,
+    USB_HOST_CALL_CLEAR_HALT,
+    USB_HOST_CALL_FREE_STREAMS,
+} USBHostCallOp;
+
+static const char *const usb_host_call_name[] = {
+    [USB_HOST_CALL_RESET]         = "libusb_reset_device",
+    [USB_HOST_CALL_SET_CONFIG]    = "libusb_set_configuration",
+    [USB_HOST_CALL_SET_INTERFACE] = "libusb_set_interface_alt_setting",
+    [USB_HOST_CALL_CLEAR_HALT]    = "libusb_clear_halt",
+    [USB_HOST_CALL_FREE_STREAMS]  = "libusb_free_streams",
+};
+
+struct USBHostCall {
     USBHostDevice                    *host;
-    USBPacket                        *p;    /* NULL once the guest canceled it */
-    libusb_device_handle             *dh;
-    int                              iface;
+    /* the guest's request; NULL where there is none, or once it is canceled */
+    USBPacket                        *p;
+    USBHostCallOp                    op;
+    int                              index; /* configuration, interface, ep */
     int                              alt;
+    unsigned char                    endpoints[30];
+    int                              nr_eps;
+    /* what the call did */
     int                              rc;
+    int                              status;      /* SET_CONFIG: p's */
+    int                              ninterfaces; /* -1: none claimed */
+    bool                             on_loop; /* the main loop makes it */
     bool                             finished;
     QemuEvent                        done;  /* the worker's call returned */
 };
 
-/* A submit, or a cancel, of a transfer that waits for a SET_INTERFACE call */
+/* A submit, or a cancel, of a transfer, or a call, that waits for a call */
 struct USBHostDeferred {
     struct libusb_transfer           *xfer;
     bool                             cancel;
+    USBHostCall                      *call;
     QSIMPLEQ_ENTRY(USBHostDeferred)  next;
 };
 
@@ -219,7 +292,9 @@ static void usb_host_release_interfaces(USBHostDevice *s);
 static void usb_host_nodev(USBHostDevice *s);
 static void usb_host_detach_kernel(USBHostDevice *s);
 static void usb_host_attach_kernel(USBHostDevice *s);
-static void usb_host_set_interface_wait(USBHostDevice *s);
+static void usb_host_call_start(USBHostCall *call);
+static void usb_host_calls_wait(USBHostDevice *s);
+static void usb_host_reset(USBHostDevice *s);
 
 /* ------------------------------------------------------------------------ */
 
@@ -232,6 +307,13 @@ static void usb_host_set_interface_wait(USBHostDevice *s);
 #define CONTROL_TIMEOUT  10000        /* 10 sec    */
 #define BULK_TIMEOUT         0        /* unlimited */
 #define INTR_TIMEOUT         0        /* unlimited */
+
+/*
+ * The most of a bulk transfer that the host is given at once. Linux's usbfs
+ * holds no more than 16 MB for all the transfers of all its users together
+ * (its parameter usbfs_memory_mb), and a guest's transfer can be larger.
+ */
+#define BULK_PIECE           (4 * MiB)
 
 #ifndef LIBUSB_API_VERSION
 # define LIBUSB_API_VERSION LIBUSBX_API_VERSION
@@ -296,9 +378,9 @@ static libusb_context *ctx;
 static uint32_t loglevel;
 
 /*
- * The SET_INTERFACE calls in flight. While there is one, the main loop
- * handles no libusb events: the other devices' completions wait for the
- * call, as the whole main loop did while it made the call itself.
+ * The calls in flight. While there is one, the main loop handles no libusb
+ * events: the other devices' completions wait for the call, as the whole
+ * main loop did while it made the call itself.
  */
 static unsigned int events_paused;
 
@@ -452,6 +534,35 @@ static int usb_host_get_port(libusb_device *dev, char *port, size_t len)
     return off;
 }
 
+/*
+ * The serial number of a device, open as dh or not open at all: "" where it
+ * has none, NULL where it can't be read.
+ */
+static char *usb_host_read_serial(libusb_device *dev, libusb_device_handle *dh,
+                                  const struct libusb_device_descriptor *ddesc)
+{
+    libusb_device_handle *own = NULL;
+    char serial[128];
+    int rc;
+
+    if (!ddesc->iSerialNumber) {
+        return g_strdup("");
+    }
+    if (!dh) {
+        if (libusb_open(dev, &own) != 0) {
+            return NULL;
+        }
+        dh = own;
+    }
+    rc = libusb_get_string_descriptor_ascii(dh, ddesc->iSerialNumber,
+                                            (unsigned char *)serial,
+                                            sizeof(serial));
+    if (own) {
+        libusb_close(own);
+    }
+    return rc < 0 ? NULL : g_strndup(serial, MIN(rc, sizeof(serial) - 1));
+}
+
 static void usb_host_libusb_error(const char *func, int rc)
 {
     const char *errname;
@@ -511,14 +622,49 @@ static void usb_host_xfer_unsent(struct libusb_transfer *xfer,
     xfer->callback(xfer);
 }
 
-/* libusb_submit_transfer, or its place in the deferred queue */
+/*
+ * What each piece of a bulk transfer but the last is a multiple of: a burst of
+ * the endpoint's packets, so that none ends in a short packet the guest did
+ * not ask for.
+ */
+static size_t usb_host_piece_unit(USBHostRequest *r)
+{
+    USBEndpoint *ep = r->p->ep;
+
+    return MAX(ep->max_packet_size, 1) *
+           (r->host->ep_burst[r->in][ep->nr] + 1);
+}
+
+/*
+ * libusb_submit_transfer. Where the host has not the memory for it now, a
+ * bulk transfer goes on in smaller pieces, down to a burst.
+ */
+static int usb_host_submit_now(struct libusb_transfer *xfer)
+{
+    USBHostRequest *r = xfer->user_data;
+    int rc;
+
+    while ((rc = libusb_submit_transfer(xfer)) == LIBUSB_ERROR_NO_MEM &&
+           xfer->type == LIBUSB_TRANSFER_TYPE_BULK && r->p) {
+        size_t unit = usb_host_piece_unit(r);
+
+        if (xfer->length <= unit) {
+            break;
+        }
+        r->piece = MAX(QEMU_ALIGN_DOWN(xfer->length / 2, unit), unit);
+        xfer->length = r->piece;
+    }
+    return rc;
+}
+
+/* usb_host_submit_now, or its place in the deferred queue */
 static int usb_host_submit(USBHostDevice *s, struct libusb_transfer *xfer)
 {
     if (s->deferring) {
         usb_host_defer(s, xfer, false);
         return 0;
     }
-    return libusb_submit_transfer(xfer);
+    return usb_host_submit_now(xfer);
 }
 
 /*
@@ -546,31 +692,36 @@ static void usb_host_cancel(USBHostDevice *s, struct libusb_transfer *xfer)
 }
 
 /*
- * Make the submits and cancels that waited for a SET_INTERFACE call, in their
- * order, with whatever a completion here queues behind them. libusb's events
- * stay paused meanwhile, so no transfer completes, and none is freed, under a
- * cancel that waits. A submit that fails completes its transfer with the
- * error, as one that failed in the kernel would, and a cancel of it that
- * waits is dropped. A SET_INTERFACE started meanwhile (the guest canceled
- * this one) keeps what is left for its own call.
+ * Make the submits and cancels that waited for a call, in their order, with
+ * whatever a completion here queues behind them. libusb's events stay paused
+ * meanwhile, so no transfer completes, and none is freed, under a cancel that
+ * waits. A submit that fails completes its transfer with the error, as one
+ * that failed in the kernel would, and a cancel of it that waits is dropped.
+ * A call that waited starts in its turn, and what is behind it waits for it.
  */
 static void usb_host_run_deferred(USBHostDevice *s)
 {
     USBHostDeferred *d;
+    USBHostCall *call;
     struct libusb_transfer *xfer;
     bool cancel;
     int rc;
 
-    while (!s->setintf && (d = QSIMPLEQ_FIRST(&s->deferred)) != NULL) {
+    while (!s->call && (d = QSIMPLEQ_FIRST(&s->deferred)) != NULL) {
         QSIMPLEQ_REMOVE_HEAD(&s->deferred, next);
         xfer = d->xfer;
         cancel = d->cancel;
+        call = d->call;
         g_free(d);
+        if (call) {
+            usb_host_call_start(call);
+            continue;
+        }
         if (cancel) {
             libusb_cancel_transfer(xfer);
             continue;
         }
-        rc = libusb_submit_transfer(xfer);
+        rc = usb_host_submit_now(xfer);
         if (rc == 0) {
             continue;
         }
@@ -583,7 +734,7 @@ static void usb_host_run_deferred(USBHostDevice *s)
             usb_host_nodev(s);
         }
     }
-    if (!s->setintf) {
+    if (!s->call) {
         s->deferring = false;
     }
 }
@@ -637,7 +788,7 @@ static void usb_host_req_free(USBHostRequest *r)
     QTAILQ_REMOVE(&r->host->requests, r, next);
     /*
      * A cancel can wait for a transfer that completed: one that libusb had
-     * reaped in the same pass as a SET_INTERFACE request started.
+     * reaped in the same pass as a call started.
      */
     usb_host_undefer(r->host, r->xfer);
     libusb_free_transfer(r->xfer);
@@ -707,20 +858,75 @@ out:
     }
 }
 
+/* Make xfer the next piece of its data transfer. */
+static void usb_host_next_piece(USBHostRequest *r)
+{
+    size_t size = MIN(r->total - r->done, r->piece);
+
+    if (!r->in) {
+        r->p->actual_length = r->done;
+        usb_packet_copy(r->p, r->buffer, size);
+    }
+    /* what a transfer that ends here has moved */
+    r->p->actual_length = r->done;
+    r->xfer->length = size;
+}
+
+/* The request of a data transfer that goes in pieces of at most piece bytes */
+static USBHostRequest *usb_host_data_req(USBHostDevice *s, USBPacket *p,
+                                         size_t piece)
+{
+    size_t total = usb_packet_size(p);
+    USBHostRequest *r = usb_host_req_alloc(s, p, p->pid == USB_TOKEN_IN,
+                                           MIN(total, piece));
+
+    r->total = total;
+    r->piece = piece;
+    if (total > piece) {
+        r->piece = QEMU_ALIGN_DOWN(piece, usb_host_piece_unit(r));
+    }
+    usb_host_next_piece(r);
+    return r;
+}
+
+/*
+ * A piece of a data transfer completed. The next one follows a piece that
+ * moved whole; the guest hears of the transfer once, as it ends: with its last
+ * piece, or with one that a short packet or an error ended. What it queued
+ * behind the transfer waits for that (usb_handle_packet).
+ */
 static void LIBUSB_CALL usb_host_req_complete_data(struct libusb_transfer *xfer)
 {
     USBHostRequest *r = xfer->user_data;
     USBHostDevice  *s = r->host;
-    bool disconnect = (xfer->status == LIBUSB_TRANSFER_NO_DEVICE);
+    enum libusb_transfer_status status = xfer->status;
+    int rc;
 
     if (r->p == NULL) {
         goto out; /* request was canceled */
     }
 
-    r->p->status = status_map[xfer->status];
     if (r->in && xfer->actual_length) {
         usb_packet_copy(r->p, r->buffer, xfer->actual_length);
     }
+    r->done += xfer->actual_length;
+    r->p->actual_length = r->done;
+    if (status == LIBUSB_TRANSFER_COMPLETED &&
+        xfer->actual_length == xfer->length && r->done < r->total) {
+        if (r->cut) {
+            rc = LIBUSB_ERROR_IO;
+        } else {
+            usb_host_next_piece(r);
+            rc = usb_host_submit(s, xfer);
+            if (rc == 0) {
+                return;
+            }
+            usb_host_libusb_error("libusb_submit_transfer [piece]", rc);
+        }
+        status = rc == LIBUSB_ERROR_NO_DEVICE ? LIBUSB_TRANSFER_NO_DEVICE :
+                                                LIBUSB_TRANSFER_ERROR;
+    }
+    r->p->status = status_map[status];
     trace_usb_host_req_complete(s->bus_num, s->addr, r->p,
                                 r->p->status, r->p->actual_length);
     if (usb_host_use_combining(r->p->ep)) {
@@ -731,7 +937,7 @@ static void LIBUSB_CALL usb_host_req_complete_data(struct libusb_transfer *xfer)
 
 out:
     usb_host_req_free(r);
-    if (disconnect) {
+    if (status == LIBUSB_TRANSFER_NO_DEVICE) {
         usb_host_nodev(s);
     }
 }
@@ -1241,6 +1447,7 @@ static void usb_host_ep_update(USBHostDevice *s)
                                        endp->wMaxPacketSize);
             usb_ep_set_type(udev, pid, ep, type);
             s->ep_interval[pid == USB_TOKEN_IN][ep] = endp->bInterval;
+            s->ep_burst[pid == USB_TOKEN_IN][ep] = 0;
             usb_ep_set_ifnum(udev, pid, ep, intf->bInterfaceNumber);
             usb_ep_set_halted(udev, pid, ep, 0);
 #ifdef HAVE_STREAMS
@@ -1249,11 +1456,24 @@ static void usb_host_ep_update(USBHostDevice *s)
                         &endp_ss_comp) == LIBUSB_SUCCESS) {
                 usb_ep_set_max_streams(udev, pid, ep,
                                        endp_ss_comp->bmAttributes);
+                s->ep_burst[pid == USB_TOKEN_IN][ep] =
+                    MIN(endp_ss_comp->bMaxBurst, 15);
                 libusb_free_ss_endpoint_companion_descriptor(endp_ss_comp);
             }
 #endif
         }
     }
+}
+
+static void usb_host_reset_state(USBDevice *udev)
+{
+    int i;
+
+    for (i = 0; i < USB_MAX_INTERFACES; i++) {
+        udev->altsetting[i] = 0;
+    }
+    udev->ninterfaces = 0;
+    udev->configuration = 0;
 }
 
 static int usb_host_open(USBHostDevice *s, libusb_device *dev, int hostfd)
@@ -1263,6 +1483,8 @@ static int usb_host_open(USBHostDevice *s, libusb_device *dev, int hostfd)
     int bus_num = 0;
     int addr = 0;
     int rc;
+    char port[16] = "-";
+    g_autofree char *serial = NULL;
     Error *local_err = NULL;
 
     if (s->bh_postld_pending) {
@@ -1308,6 +1530,7 @@ static int usb_host_open(USBHostDevice *s, libusb_device *dev, int hostfd)
     libusb_get_device_descriptor(dev, &s->ddesc);
     usb_host_get_port(s->dev, s->port, sizeof(s->port));
 
+    usb_host_reset_state(udev);
     usb_ep_init(udev);
     usb_host_ep_update(s);
 
@@ -1359,11 +1582,21 @@ static int usb_host_open(USBHostDevice *s, libusb_device *dev, int hostfd)
                  "host:%d.%d", bus_num, addr);
     }
 
+    serial = usb_host_read_serial(dev, s->dh, &s->ddesc);
+    usb_host_get_port(dev, port, sizeof(port));
+
     usb_device_attach(udev, &local_err);
     if (local_err) {
         error_report_err(local_err);
         goto fail;
     }
+
+    s->had = true;
+    s->left = USB_HOST_LEFT_NO;
+    s->had_bus = bus_num;
+    pstrcpy(s->had_port, sizeof(s->had_port), port);
+    g_free(s->had_serial);
+    s->had_serial = g_steal_pointer(&serial);
 
     trace_usb_host_open_success(bus_num, addr);
     return 0;
@@ -1396,10 +1629,10 @@ static void usb_host_abort_xfers(USBHostDevice *s)
     if (QTAILQ_FIRST(&s->requests) != NULL) {
         /*
          * libusb reaps every device's completed URBs below: no other
-         * device's SET_INTERFACE call may still run, or anything wait for it.
+         * device's call may still run, or anything wait for it.
          */
         QTAILQ_FOREACH(other, &hostdevs, next) {
-            usb_host_set_interface_wait(other);
+            usb_host_calls_wait(other);
         }
     }
 
@@ -1424,9 +1657,33 @@ static void usb_host_abort_xfers(USBHostDevice *s)
     }
 }
 
+/*
+ * Whether the host has taken the device from QEMU and given it to a driver of
+ * its own.
+ *
+ * Only Linux is asked: a Mac's libusb calls an interface that QEMU has claimed
+ * one with a driver.
+ */
+static bool usb_host_lost(USBHostDevice *s)
+{
+#ifdef CONFIG_LINUX
+    int i;
+
+    for (i = 0; s->dh && i < USB_MAX_INTERFACES; i++) {
+        if (s->ifs[i].claimed &&
+            libusb_kernel_driver_active(s->dh, i) == 1) {
+            trace_usb_host_lost(s->bus_num, s->addr, i);
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
 static int usb_host_close(USBHostDevice *s)
 {
     USBDevice *udev = USB_DEVICE(s);
+    bool lost;
 
     if (s->dh == NULL) {
         return -1;
@@ -1434,7 +1691,8 @@ static int usb_host_close(USBHostDevice *s)
 
     trace_usb_host_close(s->bus_num, s->addr);
 
-    usb_host_set_interface_wait(s);
+    s->closing = true;
+    usb_host_calls_wait(s);
     usb_host_abort_xfers(s);
     usb_host_iso_free_all(s);
 
@@ -1442,8 +1700,14 @@ static int usb_host_close(USBHostDevice *s)
         usb_device_detach(udev);
     }
 
+    /*
+     * A device that the host's own driver has is not QEMU's to reset. A Linux
+     * host's kernel crashes on it where usb-storage is only just taking the
+     * device up.
+     */
+    lost = usb_host_lost(s);
     usb_host_release_interfaces(s);
-    if (s->reset_on_close) {
+    if (s->reset_on_close && !lost) {
         libusb_reset_device(s->dh);
     }
     usb_host_attach_kernel(s);
@@ -1455,6 +1719,10 @@ static int usb_host_close(USBHostDevice *s)
         close(s->hostfd);
         s->hostfd = -1;
     }
+    s->closing = false;
+    if (s->left == USB_HOST_LEFT_NO) {
+        s->left = USB_HOST_LEFT_BEFORE;
+    }
 
     usb_host_auto_check(NULL);
     return 0;
@@ -1463,6 +1731,10 @@ static int usb_host_close(USBHostDevice *s)
 static void usb_host_nodev_bh(void *opaque)
 {
     USBHostDevice *s = opaque;
+
+    if (s->dh && runstate_is_running()) {
+        s->left = USB_HOST_LEFT_NOW;
+    }
     usb_host_close(s);
 }
 
@@ -1475,12 +1747,72 @@ static void usb_host_nodev(USBHostDevice *s)
     qemu_bh_schedule(s->bh_nodev);
 }
 
+static void usb_host_take_back_in(USBHostDevice *s, int ms)
+{
+    timer_mod_anticipate(s->back_timer,
+                         qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + ms);
+}
+
+/*
+ * Resets and claims a device again that a driver of the host's has. The driver
+ * is detached first, which one that is still taking the device up refuses, as
+ * a reset must not meet it then: usb_host_close.
+ */
+static void usb_host_take_back(void *opaque)
+{
+    USBHostDevice *s = opaque;
+    int i;
+
+    if (s->deferring) {
+        /* usb_host_lost asks the device's kernel side, which a call holds */
+        usb_host_take_back_in(s, 100);
+        return;
+    }
+    if (usb_host_lost(s)) {
+        for (i = 0; i < USB_MAX_INTERFACES; i++) {
+            if (s->ifs[i].claimed) {
+                libusb_detach_kernel_driver(s->dh, i);
+            }
+        }
+        if (!usb_host_lost(s)) {
+            usb_host_reset(s);
+        } else if (++s->back_tries < 10) {
+            usb_host_take_back_in(s, 100);
+            return;
+        } else {
+            usb_host_nodev(s);
+        }
+    }
+    s->back_tries = 0;
+}
+
+/*
+ * The host has woken from sleep. A Linux host resets a device whose port lost
+ * its power, as after a sleep to RAM, takes it from QEMU, as usbfs has no way
+ * to go on with it, and gives it to the host's own driver.
+ *
+ * A device with a transfer under way, a keyboard's say, is closed as that
+ * transfer ends, and the guest sees it plugged in anew. One that the guest
+ * resets, as it does a disk whose read failed, is taken back then. An idle
+ * device stays with the host, whose desktop may mount a disk that the guest
+ * has mounted. So it is taken back here, and the guest sees nothing.
+ *
+ * The host is still giving its devices to their drivers as QEMU wakes, hence
+ * the wait. It is shorter than the second for which usb-storage keeps a
+ * stick's disk from the host.
+ */
+static void usb_host_woke(Notifier *n, void *data)
+{
+    usb_host_take_back_in(container_of(n, USBHostDevice, wake), 500);
+}
+
 static void usb_host_exit_notifier(struct Notifier *n, void *data)
 {
     USBHostDevice *s = container_of(n, USBHostDevice, exit);
 
     if (s->dh) {
-        usb_host_set_interface_wait(s);
+        s->closing = true;
+        usb_host_calls_wait(s);
         usb_host_abort_xfers(s);
         usb_host_release_interfaces(s);
         if (s->reset_on_close) {
@@ -1576,9 +1908,100 @@ static void usb_host_realize(USBDevice *udev, Error **errp)
 
     s->exit.notify = usb_host_exit_notifier;
     qemu_add_exit_notifier(&s->exit);
+    s->back_timer = timer_new_ms(QEMU_CLOCK_REALTIME, usb_host_take_back, s);
+    s->wake.notify = usb_host_woke;
+    qemu_add_host_wake_notifier(&s->wake);
 
     QTAILQ_INSERT_TAIL(&hostdevs, s, next);
     usb_host_auto_check(NULL);
+}
+
+/*
+ * The device it had last and those with its IDs that are others, as
+ * usb_host_set_last takes them: whether it has the device yet, the device's
+ * bus and port, the others', and the serial number, "=" before it, "?" where
+ * it can't be read.
+ */
+static char *usb_host_get_last(Object *obj, Error **errp)
+{
+    USBHostDevice *s = USB_HOST_DEVICE(obj);
+    g_autoptr(GString) last = g_string_new(NULL);
+    const char *sep = "";
+
+    if (!s->had) {
+        return g_strdup("");
+    }
+    g_string_printf(last, "%s;%d-%s;",
+                    s->dh || s->left != USB_HOST_LEFT_NO ? "in" : "out",
+                    s->had_bus, s->had_port);
+    for (guint i = 0; i < s->twins->len; i++) {
+        USBHostTwin *t = &g_array_index(s->twins, USBHostTwin, i);
+
+        if (t->errcount >= USB_HOST_TRIES) {
+            g_string_append_printf(last, "%s%d-%s", sep, t->bus, t->port);
+            sep = ",";
+        }
+    }
+    g_string_append_printf(last, ";%s%s", s->had_serial ? "=" : "?",
+                           s->had_serial ?: "");
+    return g_string_free(g_steal_pointer(&last), false);
+}
+
+static bool usb_host_parse_seat(const char *text, int *bus, char *port)
+{
+    int end = 0;
+
+    return sscanf(text, "%d-%15[-0-9.]%n", bus, port, &end) == 2 &&
+           text[end] == '\0';
+}
+
+/*
+ * For a device added in the place of one deleted, in this QEMU or another:
+ * what the last-device of that one was.
+ */
+static void usb_host_set_last(Object *obj, const char *value, Error **errp)
+{
+    USBHostDevice *s = USB_HOST_DEVICE(obj);
+    g_auto(GStrv) part = g_strsplit(value, ";", 4);
+    g_auto(GStrv) twins = NULL;
+    bool in;
+
+    if (DEVICE(obj)->realized) {
+        error_setg(errp, "last-device is set before the device is realized");
+        return;
+    }
+    if (!*value) {
+        return;
+    }
+    in = g_str_equal(part[0], "in");
+    if (g_strv_length(part) != 4 || (!in && !g_str_equal(part[0], "out")) ||
+        !usb_host_parse_seat(part[1], &s->had_bus, s->had_port) ||
+        (*part[3] != '=' && !g_str_equal(part[3], "?"))) {
+        error_setg(errp, "last-device is not one that usb-host gave");
+        return;
+    }
+    twins = g_strsplit(part[2], ",", -1);
+    for (int i = 0; twins[i]; i++) {
+        USBHostTwin t = { .errcount = USB_HOST_TRIES };
+
+        if (!usb_host_parse_seat(twins[i], &t.bus, t.port)) {
+            error_setg(errp, "last-device names a port that is none");
+            return;
+        }
+        g_array_append_val(s->twins, t);
+    }
+    g_free(s->had_serial);
+    s->had_serial = *part[3] == '=' ? g_strdup(part[3] + 1) : NULL;
+    s->had = true;
+    s->left = in ? USB_HOST_LEFT_BEFORE : USB_HOST_LEFT_NO;
+}
+
+static void usb_host_instance_finalize(Object *obj)
+{
+    USBHostDevice *s = USB_HOST_DEVICE(obj);
+
+    g_free(s->had_serial);
+    g_array_free(s->twins, true);
 }
 
 static void usb_host_instance_init(Object *obj)
@@ -1586,6 +2009,7 @@ static void usb_host_instance_init(Object *obj)
     USBDevice *udev = USB_DEVICE(obj);
     USBHostDevice *s = USB_HOST_DEVICE(udev);
 
+    s->twins = g_array_new(false, true, sizeof(USBHostTwin));
     device_add_bootindex_property(obj, &s->bootindex,
                                   "bootindex", NULL,
                                   &udev->qdev);
@@ -1596,6 +2020,8 @@ static void usb_host_unrealize(USBDevice *udev)
     USBHostDevice *s = USB_HOST_DEVICE(udev);
 
     qemu_remove_exit_notifier(&s->exit);
+    notifier_remove(&s->wake);
+    timer_free(s->back_timer);
     QTAILQ_REMOVE(&hostdevs, s, next);
     usb_host_close(s);
     /*
@@ -1619,6 +2045,7 @@ static void usb_host_cancel_packet(USBDevice *udev, USBPacket *p)
 {
     USBHostDevice *s = USB_HOST_DEVICE(udev);
     USBHostRequest *r;
+    USBHostDeferred *d;
 
     if (p->combined) {
         usb_combined_packet_cancel(udev, p);
@@ -1627,9 +2054,18 @@ static void usb_host_cancel_packet(USBDevice *udev, USBPacket *p)
 
     trace_usb_host_req_canceled(s->bus_num, s->addr, p);
 
-    if (s->setintf && s->setintf->p == p) {
-        s->setintf->p = NULL; /* the call still runs, and its result applies */
+    if (s->call && s->call->p == p) {
+        s->call->p = NULL; /* the call still runs, and its result applies */
         return;
+    }
+    QSIMPLEQ_FOREACH(d, &s->deferred, next) {
+        if (d->call && d->call->p == p) {
+            /* the call never reaches the device */
+            QSIMPLEQ_REMOVE(&s->deferred, d, USBHostDeferred, next);
+            g_free(d->call);
+            g_free(d);
+            return;
+        }
     }
 
     r = usb_host_req_find(s, p);
@@ -1688,17 +2124,15 @@ static void usb_host_attach_kernel(USBHostDevice *s)
     libusb_free_config_descriptor(conf);
 }
 
-static int usb_host_claim_interfaces(USBHostDevice *s, int configuration)
+/*
+ * Claims the interfaces of the device's configuration, from the worker. Their
+ * number goes to *ninterfaces, which an unconfigured device leaves as it was.
+ */
+static int usb_host_claim_interfaces(USBHostDevice *s, int configuration,
+                                     int *ninterfaces)
 {
-    USBDevice *udev = USB_DEVICE(s);
     g_autoptr(libusb_config_descriptor) conf = NULL;
     int rc, i, claimed;
-
-    for (i = 0; i < USB_MAX_INTERFACES; i++) {
-        udev->altsetting[i] = 0;
-    }
-    udev->ninterfaces   = 0;
-    udev->configuration = 0;
 
     usb_host_detach_kernel(s);
 
@@ -1726,9 +2160,7 @@ static int usb_host_claim_interfaces(USBHostDevice *s, int configuration)
         return USB_RET_STALL;
     }
 
-    udev->ninterfaces   = conf->bNumInterfaces;
-    udev->configuration = configuration;
-
+    *ninterfaces = claimed;
     return USB_RET_SUCCESS;
 }
 
@@ -1755,128 +2187,268 @@ static void usb_host_set_address(USBHostDevice *s, int addr)
     udev->addr = addr;
 }
 
-static void usb_host_set_config(USBHostDevice *s, int config, USBPacket *p)
+/* The guest's SET_CONFIGURATION on the device, from the worker */
+static void usb_host_call_set_config(USBHostCall *call)
 {
-    int rc = 0;
-
-    trace_usb_host_set_config(s->bus_num, s->addr, config);
+    USBHostDevice *s = call->host;
 
     usb_host_release_interfaces(s);
     if (s->ddesc.bNumConfigurations != 1) {
-        rc = libusb_set_configuration(s->dh, config);
-        if (rc != 0) {
-            usb_host_libusb_error("libusb_set_configuration", rc);
-            p->status = USB_RET_STALL;
-            if (rc == LIBUSB_ERROR_NO_DEVICE) {
-                usb_host_nodev(s);
-            }
+        call->rc = libusb_set_configuration(s->dh, call->index);
+        if (call->rc != 0) {
+            call->status = USB_RET_STALL;
             return;
         }
     }
-    p->status = usb_host_claim_interfaces(s, config);
-    if (p->status != USB_RET_SUCCESS) {
-        return;
-    }
-    usb_host_ep_update(s);
+    call->status = usb_host_claim_interfaces(s, call->index,
+                                             &call->ninterfaces);
 }
 
-static int usb_host_set_interface_worker(void *opaque)
+static int usb_host_call_worker(void *opaque)
 {
-    USBHostSetIntf *job = opaque;
+    USBHostCall *call = opaque;
+    libusb_device_handle *dh = call->host->dh;
 
-    job->rc = libusb_set_interface_alt_setting(job->dh, job->iface, job->alt);
-    qemu_event_set(&job->done);
+    switch (call->op) {
+    case USB_HOST_CALL_RESET:
+        call->rc = libusb_reset_device(dh);
+        break;
+    case USB_HOST_CALL_SET_CONFIG:
+        usb_host_call_set_config(call);
+        break;
+    case USB_HOST_CALL_SET_INTERFACE:
+        call->rc = libusb_set_interface_alt_setting(dh, call->index,
+                                                    call->alt);
+        break;
+    case USB_HOST_CALL_CLEAR_HALT:
+        call->rc = libusb_clear_halt(dh, call->index);
+        break;
+    case USB_HOST_CALL_FREE_STREAMS:
+#ifdef HAVE_STREAMS
+        call->rc = libusb_free_streams(dh, call->endpoints, call->nr_eps);
+#endif
+        break;
+    }
+    qemu_event_set(&call->done);
     return 0;
 }
 
-/* Apply what the worker's call did, and complete the guest's request */
-static void usb_host_set_interface_finish(USBHostSetIntf *job)
+/* Complete the guest's request, if a call has one still */
+static void usb_host_call_answer(USBHostCall *call, int status)
 {
-    USBHostDevice *s = job->host;
+    USBHostDevice *s = call->host;
+    USBPacket *p = call->p;
+
+    if (p) {
+        call->p = NULL;
+        p->status = status;
+        trace_usb_host_req_emulated(s->bus_num, s->addr, p, p->status);
+        usb_generic_async_ctrl_complete(USB_DEVICE(s), p);
+    }
+}
+
+/* Apply what the worker's call did, and complete the guest's request */
+static void usb_host_call_finish(USBHostCall *call)
+{
+    USBHostDevice *s = call->host;
     USBDevice *udev = USB_DEVICE(s);
-    USBPacket *p = job->p;
+    int status = USB_RET_SUCCESS;
+    bool gone = false;
 
-    assert(s->setintf == job && !job->finished);
-    s->setintf = NULL;
-    job->finished = true;
-    trace_usb_host_set_interface_done(s->bus_num, s->addr, job->iface,
-                                      job->alt, job->rc);
+    assert(s->call == call && !call->finished);
+    s->call = NULL;
+    call->finished = true;
+    trace_usb_host_call_done(s->bus_num, s->addr, usb_host_call_name[call->op],
+                             call->index, call->rc);
 
-    if (job->rc == 0) {
-        udev->altsetting[job->iface] = job->alt;
+    switch (call->op) {
+    case USB_HOST_CALL_RESET:
+        gone = call->rc != 0;
+        break;
+    case USB_HOST_CALL_SET_CONFIG:
+        status = call->status;
+        gone = call->rc == LIBUSB_ERROR_NO_DEVICE;
+        if (call->rc != 0) {
+            usb_host_libusb_error(usb_host_call_name[call->op], call->rc);
+            break;
+        }
+        usb_host_reset_state(udev);
+        if (call->ninterfaces >= 0) {
+            udev->ninterfaces = call->ninterfaces;
+            udev->configuration = call->index;
+        }
+        if (status == USB_RET_SUCCESS) {
+            usb_host_ep_update(s);
+        }
+        break;
+    case USB_HOST_CALL_SET_INTERFACE:
+        gone = call->rc == LIBUSB_ERROR_NO_DEVICE;
+        if (call->rc != 0) {
+            usb_host_libusb_error(usb_host_call_name[call->op], call->rc);
+            status = USB_RET_STALL;
+            break;
+        }
+        udev->altsetting[call->index] = call->alt;
         usb_host_ep_update(s);
-    } else {
-        usb_host_libusb_error("libusb_set_interface_alt_setting", job->rc);
+        break;
+    case USB_HOST_CALL_CLEAR_HALT:
+        usb_ep_set_halted(udev, (call->index & USB_DIR_IN) ?
+                          USB_TOKEN_IN : USB_TOKEN_OUT,
+                          call->index & 0x0f, 0);
+        break;
+    case USB_HOST_CALL_FREE_STREAMS:
+        break;
     }
     /* what waited for the call, then libusb's events, whatever rc is */
     usb_host_run_deferred(s);
     usb_host_events_resume();
-    if (p) {
-        p->status = job->rc == 0 ? USB_RET_SUCCESS : USB_RET_STALL;
-        trace_usb_host_req_emulated(s->bus_num, s->addr, p, p->status);
-        usb_generic_async_ctrl_complete(udev, p);
-    }
-    if (job->rc == LIBUSB_ERROR_NO_DEVICE) {
+    usb_host_call_answer(call, status);
+    if (gone) {
         usb_host_nodev(s);
     }
 }
 
-static void usb_host_set_interface_complete(void *opaque, int ret)
+static void usb_host_call_complete(void *opaque, int ret)
 {
-    USBHostSetIntf *job = opaque;
+    USBHostCall *call = opaque;
 
-    if (!job->finished) {
-        usb_host_set_interface_finish(job);
+    if (!call->finished) {
+        usb_host_call_finish(call);
     }
-    qemu_event_destroy(&job->done);
-    g_free(job);
+    qemu_event_destroy(&call->done);
+    g_free(call);
+}
+
+#ifdef CONFIG_WIN32
+static void usb_host_call_on_loop(void *opaque)
+{
+    USBHostCall *call = opaque;
+
+    if (!call->finished) {
+        usb_host_call_worker(call);
+    }
+    usb_host_call_complete(call, 0);
+}
+#endif
+
+/* Make a call whose turn has come */
+static void usb_host_call_start(USBHostCall *call)
+{
+    USBHostDevice *s = call->host;
+
+    if (s->closing) {
+        usb_host_call_answer(call, USB_RET_NODEV);
+        g_free(call);
+        return;
+    }
+    if (call->op == USB_HOST_CALL_RESET) {
+        if (usb_host_lost(s)) {
+            /* Its guest's transfer failed as the host woke: usb_host_woke. */
+            usb_host_take_back_in(s, 100);
+            g_free(call);
+            return;
+        }
+        trace_usb_host_reset(s->bus_num, s->addr);
+    } else if (call->op == USB_HOST_CALL_SET_INTERFACE) {
+        usb_host_iso_free_all(s);
+    }
+
+    qemu_event_init(&call->done, false);
+    s->call = call;
+    usb_host_events_pause();
+#ifdef CONFIG_WIN32
+    if (call->op == USB_HOST_CALL_SET_CONFIG) {
+        /*
+         * libusb sends WinUSB this one as a control transfer of its own, with
+         * a second's time-out, and handles its events as it waits, which runs
+         * the callbacks of the other transfers: not for a worker.
+         */
+        call->on_loop = true;
+        aio_bh_schedule_oneshot(qemu_get_aio_context(), usb_host_call_on_loop,
+                                call);
+        return;
+    }
+#endif
+    thread_pool_submit_aio(usb_host_call_worker, call,
+                           usb_host_call_complete, call);
 }
 
 /*
- * Wait for the SET_INTERFACE request in flight, if any, and apply it, and make
- * the submits and cancels that waited for it, before anything else changes
- * the device's state or closes its handle.
+ * A reset, a new configuration or a new setting of its interface ends a
+ * transfer that is on its way, as the host's kernel ends what it holds of it:
+ * a transfer between two pieces does not go on behind the call.
  */
-static void usb_host_set_interface_wait(USBHostDevice *s)
+static void usb_host_cut_transfers(USBHostDevice *s, const USBHostCall *call)
 {
-    USBHostSetIntf *job = s->setintf;
+    USBHostRequest *r;
 
-    if (job) {
-        qemu_event_wait(&job->done);
-        usb_host_set_interface_finish(job);
-    } else if (s->deferring) {
-        usb_host_run_deferred(s); /* from a completion that run made */
+    if (call->op != USB_HOST_CALL_RESET &&
+        call->op != USB_HOST_CALL_SET_CONFIG &&
+        call->op != USB_HOST_CALL_SET_INTERFACE) {
+        return;
+    }
+    QTAILQ_FOREACH(r, &s->requests, next) {
+        if (r->p && r->p->ep->nr != 0 &&
+            (call->op != USB_HOST_CALL_SET_INTERFACE ||
+             r->p->ep->ifnum == call->index)) {
+            r->cut = true;
+        }
     }
 }
 
-static void usb_host_set_interface(USBHostDevice *s, int iface, int alt,
-                                   USBPacket *p)
+/* Make a call on the device, after whatever the guest has sent it before */
+static void usb_host_queue_call(USBHostDevice *s, const USBHostCall *what)
 {
-    USBHostSetIntf *job;
+    USBHostDeferred *d = g_new0(USBHostDeferred, 1);
 
-    trace_usb_host_set_interface(s->bus_num, s->addr, iface, alt);
+    d->call = g_memdup2(what, sizeof(*what));
+    d->call->host = s;
+    d->call->ninterfaces = -1;
+    usb_host_cut_transfers(s, what);
+    QSIMPLEQ_INSERT_TAIL(&s->deferred, d, next);
+    if (!s->deferring) {
+        s->deferring = true;
+        usb_host_run_deferred(s);
+    }
+}
 
-    usb_host_iso_free_all(s);
+/*
+ * Wait for the calls in flight and queued, if any, and apply them, and make
+ * the submits and cancels that waited for them, before anything else changes
+ * the device's state or closes its handle.
+ */
+static void usb_host_calls_wait(USBHostDevice *s)
+{
+    USBHostCall *call;
 
-    if (iface >= USB_MAX_INTERFACES) {
-        p->status = USB_RET_STALL;
-        trace_usb_host_req_emulated(s->bus_num, s->addr, p, p->status);
+    while (s->deferring) {
+        call = s->call;
+        if (!call) {
+            usb_host_run_deferred(s); /* from a completion that run made */
+            continue;
+        }
+        if (call->on_loop) {
+            usb_host_call_worker(call);
+        } else {
+            qemu_event_wait(&call->done);
+        }
+        usb_host_call_finish(call);
+    }
+}
+
+/*
+ * Reset the device. A guest that gets no answer resets it again and again: a
+ * reset that follows another with nothing between them is that other one.
+ */
+static void usb_host_reset(USBHostDevice *s)
+{
+    USBHostDeferred *d = QSIMPLEQ_LAST(&s->deferred, USBHostDeferred, next);
+    USBHostCall *last = d ? d->call : s->call;
+
+    if (last && last->op == USB_HOST_CALL_RESET) {
         return;
     }
-
-    job = g_new0(USBHostSetIntf, 1);
-    job->host = s;
-    job->p = p;
-    job->dh = s->dh;
-    job->iface = iface;
-    job->alt = alt;
-    qemu_event_init(&job->done, false);
-    s->setintf = job;
-    s->deferring = true;
-    usb_host_events_pause();
-    thread_pool_submit_aio(usb_host_set_interface_worker, job,
-                           usb_host_set_interface_complete, job);
-    p->status = USB_RET_ASYNC;
+    usb_host_queue_call(s, &(USBHostCall) { .op = USB_HOST_CALL_RESET });
 }
 
 static void usb_host_handle_control(USBDevice *udev, USBPacket *p,
@@ -1889,39 +2461,48 @@ static void usb_host_handle_control(USBDevice *udev, USBPacket *p,
 
     trace_usb_host_req_control(s->bus_num, s->addr, p, request, value, index);
 
-    if (s->dh == NULL) {
+    if (s->dh == NULL || s->closing) {
         p->status = USB_RET_NODEV;
         trace_usb_host_req_emulated(s->bus_num, s->addr, p, p->status);
         return;
     }
 
-    /*
-     * Control requests reach the device in the guest's order. One waits here
-     * only when the guest canceled a SET_INTERFACE that still runs.
-     */
-    usb_host_set_interface_wait(s);
-
     switch (request) {
     case DeviceOutRequest | USB_REQ_SET_ADDRESS:
+        /* QEMU's own, and never asynchronous: xhci_address_slot */
         usb_host_set_address(s, value);
         trace_usb_host_req_emulated(s->bus_num, s->addr, p, p->status);
         return;
 
     case DeviceOutRequest | USB_REQ_SET_CONFIGURATION:
-        usb_host_set_config(s, value & 0xff, p);
-        trace_usb_host_req_emulated(s->bus_num, s->addr, p, p->status);
+        trace_usb_host_set_config(s->bus_num, s->addr, value & 0xff);
+        usb_host_queue_call(s, &(USBHostCall) {
+            .op = USB_HOST_CALL_SET_CONFIG, .p = p, .index = value & 0xff,
+        });
+        p->status = USB_RET_ASYNC;
         return;
 
     case InterfaceOutRequest | USB_REQ_SET_INTERFACE:
-        usb_host_set_interface(s, index, value, p);
+        trace_usb_host_set_interface(s->bus_num, s->addr, index, value);
+        if (index >= USB_MAX_INTERFACES) {
+            usb_host_iso_free_all(s);
+            p->status = USB_RET_STALL;
+            trace_usb_host_req_emulated(s->bus_num, s->addr, p, p->status);
+            return;
+        }
+        usb_host_queue_call(s, &(USBHostCall) {
+            .op = USB_HOST_CALL_SET_INTERFACE, .p = p,
+            .index = index, .alt = value,
+        });
+        p->status = USB_RET_ASYNC;
         return;
 
     case EndpointOutRequest | USB_REQ_CLEAR_FEATURE:
         if (value == 0) { /* clear halt */
-            int pid = (index & USB_DIR_IN) ? USB_TOKEN_IN : USB_TOKEN_OUT;
-            libusb_clear_halt(s->dh, index);
-            usb_ep_set_halted(udev, pid, index & 0x0f, 0);
-            trace_usb_host_req_emulated(s->bus_num, s->addr, p, p->status);
+            usb_host_queue_call(s, &(USBHostCall) {
+                .op = USB_HOST_CALL_CLEAR_HALT, .p = p, .index = index,
+            });
+            p->status = USB_RET_ASYNC;
             return;
         }
     }
@@ -1970,7 +2551,7 @@ static void usb_host_handle_data(USBDevice *udev, USBPacket *p)
 {
     USBHostDevice *s = USB_HOST_DEVICE(udev);
     USBHostRequest *r;
-    size_t size;
+    size_t size = usb_packet_size(p);
     int ep, rc;
 
     if (usb_host_use_combining(p->ep) && p->state == USB_PACKET_SETUP) {
@@ -1993,18 +2574,25 @@ static void usb_host_handle_data(USBDevice *udev, USBPacket *p)
         return;
     }
 
+    if (size > INT_MAX) {
+        /* more than a USBPacket counts */
+        p->status = USB_RET_STALL;
+        trace_usb_host_req_emulated(s->bus_num, s->addr, p, p->status);
+        return;
+    }
+
     switch (usb_ep_get_type(udev, p->pid, p->ep->nr)) {
     case USB_ENDPOINT_XFER_BULK:
-        size = usb_packet_size(p);
-        r = usb_host_req_alloc(s, p, p->pid == USB_TOKEN_IN, size);
-        if (!r->in) {
-            usb_packet_copy(p, r->buffer, size);
-        }
+        /*
+         * A stream's transfer goes whole: the packets of a stream do not wait
+         * for each other here, and a later one would pass between two pieces.
+         */
+        r = usb_host_data_req(s, p, p->stream ? size : BULK_PIECE);
         ep = p->ep->nr | (r->in ? USB_DIR_IN : 0);
         if (p->stream) {
 #ifdef HAVE_STREAMS
             libusb_fill_bulk_stream_transfer(r->xfer, s->dh, ep, p->stream,
-                                             r->buffer, size,
+                                             r->buffer, r->xfer->length,
                                              usb_host_req_complete_data, r,
                                              BULK_TIMEOUT);
 #else
@@ -2014,19 +2602,16 @@ static void usb_host_handle_data(USBDevice *udev, USBPacket *p)
 #endif
         } else {
             libusb_fill_bulk_transfer(r->xfer, s->dh, ep,
-                                      r->buffer, size,
+                                      r->buffer, r->xfer->length,
                                       usb_host_req_complete_data, r,
                                       BULK_TIMEOUT);
         }
         break;
     case USB_ENDPOINT_XFER_INT:
-        r = usb_host_req_alloc(s, p, p->pid == USB_TOKEN_IN, p->iov.size);
-        if (!r->in) {
-            usb_packet_copy(p, r->buffer, p->iov.size);
-        }
+        r = usb_host_data_req(s, p, size);
         ep = p->ep->nr | (r->in ? USB_DIR_IN : 0);
         libusb_fill_interrupt_transfer(r->xfer, s->dh, ep,
-                                       r->buffer, p->iov.size,
+                                       r->buffer, r->xfer->length,
                                        usb_host_req_complete_data, r,
                                        INTR_TIMEOUT);
         break;
@@ -2077,7 +2662,6 @@ static void usb_host_flush_ep_queue(USBDevice *dev, USBEndpoint *ep)
 static void usb_host_handle_reset(USBDevice *udev)
 {
     USBHostDevice *s = USB_HOST_DEVICE(udev);
-    int rc;
 
     if (!s->allow_one_guest_reset && !s->allow_all_guest_resets) {
         return;
@@ -2086,13 +2670,7 @@ static void usb_host_handle_reset(USBDevice *udev)
         return;
     }
 
-    trace_usb_host_reset(s->bus_num, s->addr);
-
-    usb_host_set_interface_wait(s);
-    rc = libusb_reset_device(s->dh);
-    if (rc != 0) {
-        usb_host_nodev(s);
-    }
+    usb_host_reset(s);
 }
 
 static int usb_host_alloc_streams(USBDevice *udev, USBEndpoint **eps,
@@ -2103,7 +2681,7 @@ static int usb_host_alloc_streams(USBDevice *udev, USBEndpoint **eps,
     unsigned char endpoints[30];
     int i, rc;
 
-    usb_host_set_interface_wait(s);
+    usb_host_calls_wait(s);
     for (i = 0; i < nr_eps; i++) {
         endpoints[i] = eps[i]->nr;
         if (eps[i]->pid == USB_TOKEN_IN) {
@@ -2130,17 +2708,18 @@ static void usb_host_free_streams(USBDevice *udev, USBEndpoint **eps,
 {
 #ifdef HAVE_STREAMS
     USBHostDevice *s = USB_HOST_DEVICE(udev);
-    unsigned char endpoints[30];
+    USBHostCall call = {
+        .op = USB_HOST_CALL_FREE_STREAMS, .nr_eps = nr_eps,
+    };
     int i;
 
-    usb_host_set_interface_wait(s);
     for (i = 0; i < nr_eps; i++) {
-        endpoints[i] = eps[i]->nr;
+        call.endpoints[i] = eps[i]->nr;
         if (eps[i]->pid == USB_TOKEN_IN) {
-            endpoints[i] |= 0x80;
+            call.endpoints[i] |= 0x80;
         }
     }
-    libusb_free_streams(s->dh, endpoints, nr_eps);
+    usb_host_queue_call(s, &call);
 #endif
 }
 
@@ -2241,6 +2820,10 @@ static void usb_host_class_initfn(ObjectClass *klass, const void *data)
     uc->free_streams   = usb_host_free_streams;
     dc->vmsd = &vmstate_usb_host;
     device_class_set_props(dc, usb_host_dev_properties);
+    object_class_property_add_str(klass, "last-device", usb_host_get_last,
+                                  usb_host_set_last);
+    object_class_property_set_description(klass, "last-device",
+        "The host device it had last, which it takes no other one for");
     set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
 }
 
@@ -2250,6 +2833,8 @@ static const TypeInfo usb_host_dev_info = {
     .instance_size = sizeof(USBHostDevice),
     .class_init    = usb_host_class_initfn,
     .instance_init = usb_host_instance_init,
+    .instance_finalize = usb_host_instance_finalize,
+    .secure        = true,
 };
 module_obj(TYPE_USB_HOST_DEVICE);
 module_kconfig(USB);
@@ -2276,13 +2861,244 @@ static void usb_host_vm_state(void *unused, bool running, RunState state)
     }
 }
 
+/* Whether the filter of s takes a device, whatever device s had */
+static bool usb_host_match(USBHostDevice *s, libusb_device *dev,
+                           const struct libusb_device_descriptor *ddesc,
+                           const char *port)
+{
+    struct USBAutoFilter *f = &s->match;
+
+    return ddesc->bDeviceClass != LIBUSB_CLASS_HUB &&
+           (!f->bus_num || f->bus_num == libusb_get_bus_number(dev)) &&
+           (!f->addr || f->addr == libusb_get_device_address(dev)) &&
+           (!f->port || !strcmp(f->port, port)) &&
+           (!f->vendor_id || f->vendor_id == ddesc->idVendor) &&
+           (!f->product_id || f->product_id == ddesc->idProduct);
+}
+
+/* What s knows of the device as another than its own, or NULL */
+static USBHostTwin *usb_host_twin(USBHostDevice *s, libusb_device *dev,
+                                  const char *port)
+{
+    int addr = libusb_get_device_address(dev);
+
+    for (guint i = 0; i < s->twins->len; i++) {
+        USBHostTwin *t = &g_array_index(s->twins, USBHostTwin, i);
+
+        if (t->bus == libusb_get_bus_number(dev) && !strcmp(t->port, port) &&
+            (!t->addr || t->addr == addr)) {
+            t->addr = addr;
+            return t;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * The device is another than that of s; or, for fewer errors than
+ * USB_HOST_TRIES, that many more times it didn't tell.
+ */
+static void usb_host_add_twin(USBHostDevice *s, libusb_device *dev,
+                              const char *port, int errors)
+{
+    USBHostTwin *t = usb_host_twin(s, dev, port);
+
+    if (!t) {
+        USBHostTwin new = { .bus = libusb_get_bus_number(dev),
+                            .addr = libusb_get_device_address(dev) };
+
+        pstrcpy(new.port, sizeof(new.port), port);
+        g_array_append_val(s->twins, new);
+        t = &g_array_index(s->twins, USBHostTwin, s->twins->len - 1);
+    }
+    t->seen = true;
+    if (t->errcount < USB_HOST_TRIES) {
+        t->errcount += errors;
+        if (t->errcount >= USB_HOST_TRIES) {
+            trace_usb_host_twin(t->bus, t->addr, s->had_bus, s->had_port);
+        }
+    }
+}
+
+static bool usb_host_is_open(libusb_device *dev)
+{
+    USBHostDevice *s;
+
+    QTAILQ_FOREACH(s, &hostdevs, next) {
+        if (s->dh && s->dev == dev) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Which of the host's devices s opens, for one that names its device by its
+ * vendor and product ID, or NULL. A host can have several with the same IDs.
+ * Without a device yet, s takes the first. From then on it is that device's,
+ * and takes no other one for it where the two can be told apart:
+ * - a device whose serial number is another's is another device;
+ * - in the port of s's own, one with its serial number, or like it without
+ *   any, is s's own;
+ * - in another port, one that was plugged in already as s's own left is
+ *   another device. One plugged in since is s's own, moved to that port,
+ *   unless there are two such.
+ *
+ * What was plugged in as its own left, s knows from its looks at the host's
+ * devices while it had its own (usb_host_look), and from the first look after,
+ * at once where the host said that the device left. Where that look comes
+ * later (USB_HOST_LEFT_BEFORE), a device in it that s didn't know may have
+ * come before its own left or since: its serial number tells, and without one
+ * it is another device, until it is plugged in anew.
+ */
+static libusb_device *usb_host_pick(USBHostDevice *s, libusb_device **devs,
+                                    int n)
+{
+    bool named = s->had_serial && *s->had_serial;
+    libusb_device *home = NULL, *moved = NULL;
+    int count = 0;
+
+    for (int i = 0; i < n; i++) {
+        struct libusb_device_descriptor ddesc;
+        g_autofree char *serial = NULL;
+        char port[16] = "-";
+        USBHostTwin *twin;
+        bool same_port;
+
+        if (libusb_get_device_descriptor(devs[i], &ddesc) != 0) {
+            continue;
+        }
+        usb_host_get_port(devs[i], port, sizeof(port));
+        if (!usb_host_match(s, devs[i], &ddesc, port) ||
+            usb_host_is_open(devs[i])) {
+            continue;
+        }
+        if (!s->had) {
+            s->seen++;
+            return devs[i];
+        }
+        twin = usb_host_twin(s, devs[i], port);
+        if (twin) {
+            twin->seen = true;
+            if (twin->errcount >= USB_HOST_TRIES) {
+                continue;
+            }
+        }
+        same_port = s->had_bus == libusb_get_bus_number(devs[i]) &&
+                    !strcmp(s->had_port, port);
+        if (!same_port && s->left != USB_HOST_LEFT_NO &&
+            (s->left == USB_HOST_LEFT_NOW || !named)) {
+            usb_host_add_twin(s, devs[i], port, USB_HOST_TRIES);
+            continue;
+        }
+        if (s->had_serial) {
+            serial = usb_host_read_serial(devs[i], NULL, &ddesc);
+            if (!serial) {
+                usb_host_add_twin(s, devs[i], port, 1);
+                continue;
+            }
+            if (strcmp(serial, s->had_serial) != 0) {
+                usb_host_add_twin(s, devs[i], port, USB_HOST_TRIES);
+                continue;
+            }
+        }
+        if (same_port) {
+            home = devs[i];
+        } else {
+            moved = devs[i];
+            count++;
+        }
+    }
+    s->left = USB_HOST_LEFT_NO;
+    if (!home && count != 1) {
+        return NULL;
+    }
+    s->seen++;
+    return home ?: moved;
+}
+
+/* Opens the device of s where it is there and not open, and sees it is there */
+static void usb_host_look(USBHostDevice *s, libusb_device **devs, int n)
+{
+    bool by_ids = s->match.vendor_id && s->match.product_id && !s->match.addr;
+    libusb_device *dev = NULL;
+
+    for (guint i = 0; i < s->twins->len; i++) {
+        g_array_index(s->twins, USBHostTwin, i).seen = false;
+    }
+
+    if (by_ids && !s->dh) {
+        dev = usb_host_pick(s, devs, n);
+        if (dev && s->errcount < USB_HOST_TRIES) {
+            if (usb_host_open(s, dev, 0) < 0) {
+                s->errcount++;
+            } else {
+                s->errcount = 0;
+            }
+        }
+    } else {
+        for (int i = 0; i < n; i++) {
+            struct libusb_device_descriptor ddesc;
+            char port[16] = "-";
+
+            if (libusb_get_device_descriptor(devs[i], &ddesc) != 0) {
+                continue;
+            }
+            usb_host_get_port(devs[i], port, sizeof(port));
+            if (!usb_host_match(s, devs[i], &ddesc, port)) {
+                continue;
+            }
+            if (by_ids) {
+                s->seen += devs[i] == s->dev;
+                continue;
+            }
+            s->seen++;
+            if (s->errcount >= USB_HOST_TRIES || s->dh != NULL ||
+                usb_host_is_open(devs[i])) {
+                continue;
+            }
+            if (usb_host_open(s, devs[i], 0) < 0) {
+                s->errcount++;
+                continue;
+            }
+            s->errcount = 0;
+        }
+    }
+
+    /*
+     * While its own device is there, the others with its IDs are known for
+     * others. Where it isn't, usb_host_pick has to tell, as s is closed.
+     */
+    if (by_ids && s->dh && s->seen) {
+        for (int i = 0; i < n; i++) {
+            struct libusb_device_descriptor ddesc;
+            char port[16] = "-";
+
+            if (devs[i] == s->dev ||
+                libusb_get_device_descriptor(devs[i], &ddesc) != 0) {
+                continue;
+            }
+            usb_host_get_port(devs[i], port, sizeof(port));
+            if (usb_host_match(s, devs[i], &ddesc, port)) {
+                usb_host_add_twin(s, devs[i], port, USB_HOST_TRIES);
+            }
+        }
+    }
+
+    if (!s->dh || s->seen) {
+        for (guint i = s->twins->len; i-- > 0;) {
+            if (!g_array_index(s->twins, USBHostTwin, i).seen) {
+                g_array_remove_index_fast(s->twins, i);
+            }
+        }
+    }
+}
+
 static void usb_host_auto_check(void *unused)
 {
     struct USBHostDevice *s;
-    struct USBAutoFilter *f;
     libusb_device **devs = NULL;
-    struct libusb_device_descriptor ddesc;
-    int i, n;
+    int n;
 
     if (usb_host_init() != 0) {
         return;
@@ -2290,65 +3106,27 @@ static void usb_host_auto_check(void *unused)
 
     if (runstate_is_running()) {
         n = libusb_get_device_list(ctx, &devs);
-        for (i = 0; i < n; i++) {
-            if (libusb_get_device_descriptor(devs[i], &ddesc) != 0) {
-                continue;
-            }
-            if (ddesc.bDeviceClass == LIBUSB_CLASS_HUB) {
-                continue;
-            }
-            QTAILQ_FOREACH(s, &hostdevs, next) {
-                f = &s->match;
-                if (f->bus_num > 0 &&
-                    f->bus_num != libusb_get_bus_number(devs[i])) {
-                    continue;
-                }
-                if (f->addr > 0 &&
-                    f->addr != libusb_get_device_address(devs[i])) {
-                    continue;
-                }
-                if (f->port != NULL) {
-                    char port[16] = "-";
-                    usb_host_get_port(devs[i], port, sizeof(port));
-                    if (strcmp(f->port, port) != 0) {
-                        continue;
-                    }
-                }
-                if (f->vendor_id > 0 &&
-                    f->vendor_id != ddesc.idVendor) {
-                    continue;
-                }
-                if (f->product_id > 0 &&
-                    f->product_id != ddesc.idProduct) {
-                    continue;
-                }
-
-                /* We got a match */
-                s->seen++;
-                if (s->errcount >= 3) {
-                    continue;
-                }
-                if (s->dh != NULL) {
-                    continue;
-                }
-                if (usb_host_open(s, devs[i], 0) < 0) {
-                    s->errcount++;
-                    continue;
-                }
-                s->errcount = 0;
-                break;
-            }
+        QTAILQ_FOREACH(s, &hostdevs, next) {
+            usb_host_look(s, devs, n);
         }
         libusb_free_device_list(devs, 1);
 
+        /*
+         * To close a device looks at them all again, within this: what this
+         * look saw of each is read before.
+         */
         QTAILQ_FOREACH(s, &hostdevs, next) {
-            if (s->seen == 0) {
+            s->gone = s->seen == 0;
+            s->seen = 0;
+        }
+        QTAILQ_FOREACH(s, &hostdevs, next) {
+            if (s->gone) {
+                s->gone = false;
+                s->errcount = 0;
                 if (s->dh) {
                     usb_host_close(s);
                 }
-                s->errcount = 0;
             }
-            s->seen = 0;
         }
     }
 

@@ -107,6 +107,9 @@ typedef struct NvmeSubsystem {
     NvmeNamespace      *namespaces[NVME_MAX_NAMESPACES + 1];
     NvmeEnduranceGroup endgrp;
 
+    /* How many writes its controllers were sent (nvme_order_write()) */
+    uint64_t           nr_writes;
+
     struct {
         char *nqn;
 
@@ -300,6 +303,11 @@ typedef struct NvmeNamespace {
     } fdp;
 
     NvmeAtomic  atomic;
+
+    /* The writes that have not completed, of every queue, oldest first */
+    QTAILQ_HEAD(, NvmeRequest) writes;
+    /* The flushes that wait for some of them (nvme_flush_ns_cb()) */
+    QTAILQ_HEAD(, NvmeFlushAIOCB) waiting_flushes;
 } NvmeNamespace;
 
 static inline uint32_t nvme_nsid(NvmeNamespace *ns)
@@ -363,7 +371,8 @@ static inline bool nvme_wp_is_valid(NvmeZone *zone)
 static inline uint8_t *nvme_get_zd_extension(NvmeNamespace *ns,
                                              uint32_t zone_idx)
 {
-    return &ns->zd_extensions[zone_idx * ns->params.zd_extension_size];
+    return ns->zd_extensions + (uint64_t)zone_idx *
+        ns->params.zd_extension_size;
 }
 
 static inline void nvme_aor_inc_open(NvmeNamespace *ns)
@@ -412,6 +421,7 @@ static inline void nvme_fdp_stat_inc(uint64_t *a, uint64_t b)
 void nvme_ns_init_format(NvmeNamespace *ns);
 int nvme_ns_setup(NvmeNamespace *ns, Error **errp);
 void nvme_ns_drain(NvmeNamespace *ns);
+void nvme_ns_forget_writes(NvmeNamespace *ns);
 void nvme_ns_shutdown(NvmeNamespace *ns);
 void nvme_ns_cleanup(NvmeNamespace *ns);
 
@@ -458,6 +468,14 @@ typedef struct NvmeRequest {
      */
     bool                    held;
     QTAILQ_ENTRY(NvmeRequest)entry;
+    /*
+     * A command that writes to a namespace is on that namespace's list of
+     * writes until it completes, a held one too, and has its place among the
+     * subsystem's writes and flushes (nvme_order_write()).
+     */
+    struct NvmeNamespace    *writes_to;
+    uint64_t                order;
+    QTAILQ_ENTRY(NvmeRequest) write_entry;
     /*
      * If you add a new field here, please make sure to update
      * nvme_vmstate_request, pre_save_validate_aer_req() and
@@ -536,6 +554,24 @@ typedef struct NvmeSQueue {
     QTAILQ_ENTRY(NvmeSQueue) entry;
 } NvmeSQueue;
 
+/*
+ * The doorbell of an I/O submission queue, which a vCPU rings without the BQL
+ * (nvme_sq_doorbell_write()). It lives as long as the controller, its queue
+ * comes and goes.
+ */
+typedef struct NvmeSQDoorbell {
+    struct NvmeCtrl *ctrl;
+    MemoryRegion mr;
+    QEMUBH      *bh;
+    uint16_t    sqid;
+    /* The queue's size; 0 while its doorbell is not taken this way */
+    uint32_t    size;
+    /* The last tail rung that is not taken yet, with NVME_SQ_RUNG; else 0 */
+    uint32_t    rung;
+} NvmeSQDoorbell;
+
+#define NVME_SQ_RUNG (1u << 31)
+
 typedef struct NvmeCQueue {
     struct NvmeCtrl *ctrl;
     uint8_t     phase;
@@ -604,6 +640,11 @@ typedef struct NvmeCtrl {
     NvmeBus      bus;
 
     uint16_t    cntlid;
+    /* The I/O completion queues whose doorbells are noted, not taken at once */
+    unsigned long *noted_cqs;
+    QEMUBH      *noted_bh;
+    /* By queue id; that of the admin queue is not used */
+    NvmeSQDoorbell *sq_db;
     bool        qs_created;
     uint32_t    page_size;
     uint16_t    page_bits;

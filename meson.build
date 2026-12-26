@@ -78,7 +78,6 @@ have_user = have_linux_user or have_bsd_user
 ############
 
 sh = find_program('sh')
-git = find_program('git', required: false)
 python = import('python').find_installation()
 
 cc = meson.get_compiler('c')
@@ -834,6 +833,7 @@ libm = cc.find_library('m', required: false)
 threads = dependency('threads')
 util = cc.find_library('util', required: false)
 winmm = []
+powrprof = []
 socket = []
 version_res = []
 coref = []
@@ -854,10 +854,12 @@ if host_os == 'windows'
   synchronization = cc.find_library('synchronization', required: true)
   socket = cc.find_library('ws2_32', required: true)
   winmm = cc.find_library('winmm', required: true)
+  powrprof = cc.find_library('powrprof', required: true)
 
   win = import('windows')
   version_res = win.compile_resources('version.rc',
-                                      depend_files: files('pc-bios/qemu-nsis.ico'),
+                                      depend_files: files('pc-bios/qemu-nsis.ico',
+                                                          'windows.manifest'),
                                       include_directories: include_directories('.'))
   host_dsosuf = '.dll'
 elif host_os == 'darwin'
@@ -1189,13 +1191,23 @@ linux_io_uring_test = '''
 
   int main(void) { return 0; }'''
 
+# Only where --enable-linux-io-uring asks for it, never because liburing is
+# there. With it, fdmon-io_uring runs the main loop, which can then sleep
+# through a finished disk read: a nested aio_poll() in a vCPU thread leaves the
+# main loop's own wakeup unsubmitted in the ring. The option stays "auto" by
+# default, since a build directory keeps the value it was made with, and "auto"
+# means off here in an old one too. auto_features=enabled asks for it as well,
+# and meson does not say which of the two did, so the warning is for both.
 linux_io_uring = not_found
-if not get_option('linux_io_uring').auto() or have_block
+if get_option('linux_io_uring').enabled()
+  warning('io_uring is built in, as --enable-linux-io-uring or ' +
+          'auto_features=enabled asks: the main loop can sleep through a ' +
+          'finished disk read')
   linux_io_uring = dependency('liburing', version: '>=0.3',
-                              required: get_option('linux_io_uring'),
                               method: 'pkg-config')
   if not cc.links(linux_io_uring_test)
-    linux_io_uring = not_found
+    error('--enable-linux-io-uring: no program builds with this liburing.h ' +
+          'and linux/errqueue.h')
   endif
 endif
 
@@ -1784,7 +1796,8 @@ endif
 
 coreaudio = not_found
 if not get_option('coreaudio').auto() or (host_os == 'darwin' and have_system)
-  coreaudio = dependency('appleframeworks', modules: 'CoreAudio',
+  coreaudio = dependency('appleframeworks', modules: ['CoreAudio', 'AudioToolbox',
+                                                     'AVFoundation'],
                          required: get_option('coreaudio'))
 endif
 
@@ -2431,11 +2444,10 @@ endif
 
 config_host_data.set('HOST_' + host_arch.to_upper(), 1)
 
-kvm_targets_c = '""'
 if get_option('kvm').allowed() and host_os == 'linux'
   kvm_targets_c = '"' + '" ,"'.join(kvm_targets) + '"'
+  config_host_data.set('CONFIG_KVM_TARGETS', kvm_targets_c)
 endif
-config_host_data.set('CONFIG_KVM_TARGETS', kvm_targets_c)
 
 if get_option('module_upgrades') and not enable_modules
   error('Cannot enable module-upgrades as modules are not enabled')
@@ -2642,6 +2654,9 @@ config_host_data.set('CONFIG_VALLOC', cc.has_function('valloc'))
 config_host_data.set('CONFIG_MEMALIGN', cc.has_function('memalign'))
 config_host_data.set('CONFIG_PPOLL', cc.has_function('ppoll'))
 config_host_data.set('CONFIG_PREADV', cc.has_function('preadv', prefix: '#include <sys/uio.h>'))
+config_host_data.set('CONFIG_PREADV2_NOWAIT',
+                     cc.has_function('preadv2', prefix: '#define _GNU_SOURCE\n#include <sys/uio.h>') and
+                     cc.has_header_symbol('sys/uio.h', 'RWF_NOWAIT', prefix: '#define _GNU_SOURCE'))
 config_host_data.set('CONFIG_PTHREAD_FCHDIR_NP', cc.has_function('pthread_fchdir_np'))
 config_host_data.set('CONFIG_SENDFILE', cc.has_function('sendfile'))
 config_host_data.set('CONFIG_SETNS', cc.has_function('setns') and cc.has_function('unshare'))
@@ -2651,7 +2666,7 @@ config_host_data.set('CONFIG_TIMERFD', cc.has_function('timerfd_create'))
 config_host_data.set('CONFIG_GETLOADAVG', cc.has_function('getloadavg'))
 config_host_data.set('CONFIG_ARPA_INET_64', cc.has_function('htonll'))
 config_host_data.set('HAVE_COPY_FILE_RANGE', cc.has_function('copy_file_range'))
-config_host_data.set('HAVE_GETIFADDRS', cc.has_function('getifaddrs'))
+config_host_data.set('HAVE_GETIFADDRS', cc.has_function('getifaddrs', dependencies: socket))
 config_host_data.set('HAVE_GLIB_WITH_SLICE_ALLOCATOR', glib_has_gslice)
 config_host_data.set('HAVE_OPENPTY', cc.has_function('openpty', dependencies: util))
 config_host_data.set('HAVE_STRCHRNUL', cc.has_function('strchrnul', prefix: osdep_prefix))
@@ -2726,6 +2741,8 @@ if linux_io_uring.found()
                        cc.has_header_symbol('liburing.h', 'io_uring_prep_writev2'))
   config_host_data.set('HAVE_IO_URING_CQ_HAS_OVERFLOW',
                        cc.has_header_symbol('liburing.h', 'io_uring_cq_has_overflow'))
+  config_host_data.set('HAVE_IO_URING_SET_IOWAIT',
+                       cc.has_header_symbol('liburing.h', 'io_uring_set_iowait'))
 endif
 config_host_data.set('HAVE_TCP_KEEPCNT',
                      cc.has_header_symbol('netinet/tcp.h', 'TCP_KEEPCNT') or
@@ -3217,15 +3234,15 @@ endif
 if host_os == 'windows'
   mingw_has_setjmp_longjmp = cc.links('''
     #include <setjmp.h>
+    #include <stddef.h>
     int main(void) {
       /*
-       * These functions are not available in setjmp header, but may be
+       * __mingw_longjmp is not always declared in setjmp header, but may be
        * available at link time, from libmingwex.a.
        */
-      extern int __mingw_setjmp(jmp_buf);
       extern void __attribute__((noreturn)) __mingw_longjmp(jmp_buf, int);
       jmp_buf env;
-      __mingw_setjmp(env);
+      _setjmpex(env, NULL);
       __mingw_longjmp(env, 0);
     }
   ''', name: 'mingw setjmp and longjmp')
@@ -3570,25 +3587,15 @@ tracetool_depends = files(
   'scripts/tracetool/__init__.py',
 )
 
-qemu_pkgversion = get_option('pkgversion')
-git_describe_version = [git, 'describe', '--match', 'v*', '--dirty']
-if qemu_pkgversion == '' and git.found() and fs.exists('.git') and \
-    run_command(git_describe_version, check: false).returncode() == 0
-  # Refresh the version at build time, so that "make" after a commit updates it.
-  qemu_version = vcs_tag(input: 'scripts/qemu-version.h.in',
-                         output: 'qemu-version.h',
-                         command: git_describe_version,
-                         fallback: '')
-else
-  # Unlike vcs_tag(), which always defines QEMU_PKGVERSION, leave it out if
-  # empty.  include/qemu/version.h then omits the parentheses from
-  # QEMU_FULL_VERSION.
-  qemu_version_data = configuration_data()
-  if qemu_pkgversion != ''
-    qemu_version_data.set_quoted('QEMU_PKGVERSION', qemu_pkgversion)
-  endif
-  qemu_version = configure_file(output: 'qemu-version.h', configuration: qemu_version_data)
-endif
+qemu_version_cmd = [find_program('scripts/qemu-version.sh'),
+                    meson.current_source_dir(),
+                    get_option('pkgversion'), meson.project_version()]
+qemu_version = custom_target('qemu-version.h',
+                             output: 'qemu-version.h',
+                             command: qemu_version_cmd,
+                             capture: true,
+                             build_by_default: true,
+                             build_always_stale: true)
 genh += qemu_version
 
 hxdep = []
@@ -4527,8 +4534,21 @@ foreach target : target_dirs
   endif
   foreach exe: execs
     exe_name = exe['name']
+    exe_link_args = link_args
+    exe_link_depends = [block_syms, qemu_syms]
     if host_os == 'darwin'
       exe_name += '-unsigned'
+      # An embedded Info.plist whose bundle identifier gives QEMU a cache of
+      # compiled Metal shaders of its own.  Without one it shares the cache of
+      # every program with no identifier, where another's lock or reset leaves
+      # QEMU to compile all its shaders again.  It gives no name, so the
+      # Dock's name for QEMU stays the executable's.  Its usage texts are what
+      # macOS shows where it asks the user for the local network or for a
+      # folder a VM's disk is in, or for the microphone.
+      info_plist = files('pc-bios/qemu-Info.plist')
+      exe_link_args += ['-Wl,-sectcreate,__TEXT,__info_plist,' +
+                        meson.current_source_dir() / 'pc-bios/qemu-Info.plist']
+      exe_link_depends += info_plist
     endif
 
     emulator = executable(exe_name, exe['sources'],
@@ -4536,8 +4556,8 @@ foreach target : target_dirs
                c_args: c_args,
                dependencies: arch_deps + exe['dependencies'],
                objects: lib.extract_all_objects(recursive: true),
-               link_depends: [block_syms, qemu_syms],
-               link_args: link_args,
+               link_depends: exe_link_depends,
+               link_args: exe_link_args,
                win_subsystem: exe['win_subsystem'])
 
     if host_os == 'darwin'

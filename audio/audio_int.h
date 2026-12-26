@@ -32,6 +32,7 @@
 #include "qemu/audio.h"
 #include "qemu/audio-capture.h"
 #include "mixeng.h"
+#include "trim.h"
 
 struct audio_callback {
     void *opaque;
@@ -69,6 +70,26 @@ typedef struct HWVoiceOut {
     size_t pos_emul, pending_emul, size_emul;
 
     size_t samples;
+
+    /*
+     * What audio_pcm_hw_trim_out() last asked, and whether it has: each soft
+     * voice plays at it, one that joins later from its start.
+     */
+    bool trimmed;
+    int64_t trim_mhz;
+    /*
+     * The trim of a voice whose driver tells audio_pcm_hw_held_out() or
+     * audio_pcm_hw_margin_out(). One that waits, unless the driver's init_out
+     * made another (audio_trim_init()).
+     */
+    AudioTrim trim;
+    /*
+     * The most the voice's gaps may add to its reserve, in us
+     * (AUDIO_TRIM_GAP_MOST_US): nothing, unless the driver's init_out, which
+     * plays that reserve, says more.
+     */
+    int gap_most_us;
+
     QLIST_HEAD (sw_out_listhead, SWVoiceOut) sw_head;
     QLIST_HEAD (sw_cap_listhead, SWVoiceCap) cap_head;
     QLIST_ENTRY (HWVoiceOut) entries;
@@ -105,6 +126,9 @@ struct SWVoiceOut {
     HWVoiceOut *hw;
     char *name;
     struct mixeng_volume vol;
+    /* The volume the guest's device set, which a voice opened anew keeps */
+    bool has_volume;
+    Volume volume;
     struct audio_callback callback;
     QLIST_ENTRY (SWVoiceOut) entries;
 };
@@ -120,6 +144,9 @@ struct SWVoiceIn {
     HWVoiceIn *hw;
     char *name;
     struct mixeng_volume vol;
+    /* The volume the guest's device set, which a voice opened anew keeps */
+    bool has_volume;
+    Volume volume;
     struct audio_callback callback;
     QLIST_ENTRY (SWVoiceIn) entries;
 };
@@ -217,6 +244,12 @@ struct AudioMixengBackend {
     AudioBackend parent_obj;
 
     Audiodev *dev;
+    /* Holds the voices the host's device didn't open for: audio_get_silent */
+    AudioMixengBackend *silent;
+    /* Those voices' names, each said once: audio_note_silent */
+    GHashTable *silent_names;
+    /* The device is being tried again for such a voice, and logs nothing */
+    bool retrying;
 
     QEMUTimer *ts;
     GTimer *run_timer;
@@ -245,10 +278,21 @@ void audio_run(AudioMixengBackend *s, const char *msg);
  * Plays @hw's soft voices @offset_mhz millihertz faster than @hw's rate
  * (slower where it is negative), through each one's resampler, which goes on
  * from where it stands: the voice's rate takes up its device's drift with no
- * step in its audio. A soft voice that joins later plays at the voice's own
- * rate until the next call.
+ * step in its audio. A soft voice that joins later plays so from its start.
+ * The first call for a voice comes before its audio, after
+ * st_rate_prepare_trim().
  */
 void audio_pcm_hw_trim_out(HWVoiceOut *hw, int64_t offset_mhz);
+
+/*
+ * The host holds @held frames of the voice still to play, now that the driver
+ * is asked for its free space. The voice's rate is trimmed by them once its
+ * guest's clock and its host's part (trim.h).
+ */
+void audio_pcm_hw_held_out(HWVoiceOut *hw, size_t held);
+
+/* The same, for a driver that knows the voice's margin (trim.h), in us. */
+void audio_pcm_hw_margin_out(HWVoiceOut *hw, int64_t margin_us);
 
 typedef struct RateCtl {
     int64_t start_ticks;

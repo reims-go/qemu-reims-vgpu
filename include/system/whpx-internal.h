@@ -59,11 +59,15 @@ struct whpx_state {
      * offered no TSC deadline timer (whpx_tsc_deadline_refused)
      */
     bool tsc_deadline_refused;
-
-    bool doorbell_unique_match_bug;
-    WHV_DOORBELL_MATCH_DATA *doorbells;
-    unsigned nr_doorbells;
-    unsigned cap_doorbells;
+    /* Hyper-V can track the pages of a mapping the guest writes */
+    bool dirty_tracking;
+    /*
+     * Its answers took too long (whpx_dirty_query_too_slow), and it is asked
+     * no more: every page of a display's region counts as written
+     */
+    bool dirty_queries_stopped;
+    /* When the last slow answer came, 0 before the first */
+    int64_t dirty_query_last_slow;
 };
 
 extern struct whpx_state whpx_global;
@@ -137,16 +141,10 @@ void whpx_apic_get(APICCommonState *s);
         const WHV_MEMORY_RANGE_ENTRY *GpaRanges, UINT32 GpaRangesCount, \
         WHV_ADVISE_GPA_RANGE_CODE Advice, const VOID *AdviceBuffer, \
         UINT32 AdviceBufferSizeInBytes)) \
-  X(HRESULT, WHvRegisterPartitionDoorbellEvent, \
+  X(HRESULT, WHvQueryGpaRangeDirtyBitmap, \
         (WHV_PARTITION_HANDLE Partition, \
-        const WHV_DOORBELL_MATCH_DATA *MatchData, HANDLE EventHandle)) \
-  X(HRESULT, WHvUnregisterPartitionDoorbellEvent, \
-        (WHV_PARTITION_HANDLE Partition, \
-        const WHV_DOORBELL_MATCH_DATA *MatchData)) \
-  X(HRESULT, WHvGetVirtualProcessorCounters, \
-        (WHV_PARTITION_HANDLE Partition, UINT32 VpIndex, \
-        WHV_PROCESSOR_COUNTER_SET CounterSet, VOID *Buffer, \
-        UINT32 BufferSizeInBytes, UINT32 *BytesWritten)) \
+        WHV_GUEST_PHYSICAL_ADDRESS GuestAddress, UINT64 RangeSizeInBytes, \
+        UINT64 *Bitmap, UINT32 BitmapSizeInBytes)) \
   LIST_WINHVPLATFORM_FUNCTIONS_SUPPLEMENTAL_ARCH(X)
 
 #define WHP_DEFINE_TYPE(return_type, function_name, signature) \

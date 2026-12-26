@@ -19,15 +19,26 @@
  * (PW_SYNC_WAIT_NS in audio/pwaudio.c, 2 s), its HDA playback moving at the
  * rate as above.
  *
+ * A third daemon ends under a running QEMU and starts again, as one its user
+ * or an update restarts: QEMU's streams must reach the new one, with no
+ * restart of the VM.
+ *
+ * Two more have an output each: a sink, and the stand-in PipeWire makes where
+ * there is none. QEMU says at its start that there is no output device beside
+ * a daemon with neither and one with the stand-in, and only there.
+ *
  * A watcher process kills each daemon and removes its directory however the
  * test ends, a SIGKILL included; the daemons read no system or user
  * configuration and reach no D-Bus. Without a pipewire binary on PATH every
- * case is skipped, and the test says SKIPPED.
+ * case is skipped, and the test says SKIPPED, but for two of virtio-sound
+ * capture, which need no daemon: on a backend that opens no voice for it, and
+ * of the samples it gives the guest, which ALSA reads from a file.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include "qemu/bswap.h"
@@ -97,6 +108,8 @@ static int64_t clock_ns(QTestState *qts)
 typedef struct {
     /* Whether it loads libpipewire-module-access. */
     bool access;
+    /* The name of the one sink it has, if any. */
+    const char *sink;
     char *dir;
     pid_t pid;
     pid_t watcher;
@@ -109,6 +122,11 @@ static char *pw_bin;
 static Daemon pwd = { .access = true };
 /* The daemon without client access. */
 static Daemon pwd_closed = { .access = false };
+/* The daemon that is started again. */
+static Daemon pwd_again = { .access = true };
+/* The daemons with a sink: one to hear, and PipeWire's stand-in. */
+static Daemon pwd_sink = { .access = true, .sink = "speakers" };
+static Daemon pwd_dummy = { .access = true, .sink = "auto_null" };
 
 /* Remove the daemon's directory and what it holds. */
 static bool dir_remove(const char *dir)
@@ -201,14 +219,12 @@ static void daemon_env(Daemon *d)
     g_unsetenv("JOURNAL_STREAM");
 }
 
+static void daemon_run(Daemon *d);
+
 static void daemon_start(Daemon *d)
 {
     g_autofree char *conf = NULL;
-    g_autofree char *logpath = NULL;
-    g_autofree char *sock = NULL;
-    pid_t parent = getpid();
-    int64_t deadline;
-    int fds[2];
+    g_autofree char *sink = NULL;
 
     /*
      * In /tmp, not TMPDIR: the daemon's socket paths must fit a sockaddr_un
@@ -217,6 +233,17 @@ static void daemon_start(Daemon *d)
     d->dir = g_strdup("/tmp/qtest-pipewire-XXXXXX");
     g_assert_nonnull(g_mkdtemp(d->dir));
 
+    if (d->sink) {
+        sink = g_strdup_printf("context.objects = [ { factory = adapter\n"
+                               "    args = {\n"
+                               "        factory.name = "
+                               "support.null-audio-sink\n"
+                               "        node.name = %s\n"
+                               "        media.class = Audio/Sink\n"
+                               "        object.linger = true\n"
+                               "        audio.position = [ FL FR ]\n"
+                               "    } } ]\n", d->sink);
+    }
     conf = g_strconcat("context.properties = {\n"
                        "    core.daemon = true\n"
                        "    core.name = pipewire-0\n"
@@ -225,7 +252,7 @@ static void daemon_start(Daemon *d)
                        "context.modules = [\n" CONF_MODULES,
                        d->access ?
                        "    { name = libpipewire-module-access }\n" : "",
-                       "]\n", NULL);
+                       "]\n", sink, NULL);
     write_conf(d, "pipewire.conf", conf);
     write_conf(d, "client.conf",
                "context.properties = {\n"
@@ -233,8 +260,20 @@ static void daemon_start(Daemon *d)
                "}\n" CONF_SPA_LIBS
                "context.modules = [\n" CONF_MODULES "]\n");
     daemon_env(d);
+    daemon_run(d);
+}
 
-    logpath = g_build_filename(d->dir, "pipewire.log", NULL);
+/* Run the daemon, and its watcher, in its directory. */
+static void daemon_run(Daemon *d)
+{
+    g_autofree char *logpath = g_build_filename(d->dir, "pipewire.log", NULL);
+    g_autofree char *sock = g_build_filename(d->dir, "pipewire-0", NULL);
+    Daemon *others[] = { &pwd, &pwd_closed, &pwd_again, &pwd_sink,
+                         &pwd_dummy };
+    pid_t parent = getpid();
+    int64_t deadline;
+    int fds[2];
+
     d->pid = fork();
     g_assert_cmpint(d->pid, >=, 0);
     if (d->pid == 0) {
@@ -260,18 +299,16 @@ static void daemon_start(Daemon *d)
     if (d->watcher == 0) {
         close(fds[1]);
         /* Another daemon's watcher waits for the test alone. */
-        if (d != &pwd && pwd.watcher > 0) {
-            close(pwd.watch_fd);
-        }
-        if (d != &pwd_closed && pwd_closed.watcher > 0) {
-            close(pwd_closed.watch_fd);
+        for (int i = 0; i < ARRAY_SIZE(others); i++) {
+            if (d != others[i] && others[i]->watcher > 0) {
+                close(others[i]->watch_fd);
+            }
         }
         watcher_run(fds[0], d->pid, d->dir);
     }
     close(fds[0]);
     d->watch_fd = fds[1];
 
-    sock = g_build_filename(d->dir, "pipewire-0", NULL);
     deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
     while (!g_file_test(sock, G_FILE_TEST_EXISTS)) {
         int status;
@@ -311,19 +348,15 @@ static bool daemon_ensure(Daemon *d)
     return true;
 }
 
-/* Stop the daemon at the test's end, and say that it is gone. */
-static void daemon_stop(Daemon *d)
+/* End the daemon and its watcher, and say so. */
+static void daemon_halt(Daemon *d)
 {
-    g_autofree char *logpath = NULL;
+    g_autofree char *logpath = g_build_filename(d->dir, "pipewire.log", NULL);
     g_autofree char *log_text = NULL;
     int status = 0;
     pid_t pid = d->pid;
     int64_t deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
-    bool removed;
 
-    if (!d->dir) {
-        return;
-    }
     if (pid > 0) {
         kill(pid, SIGTERM);
         while (waitpid(pid, &status, WNOHANG) == 0) {
@@ -336,11 +369,9 @@ static void daemon_stop(Daemon *d)
         }
         d->pid = 0;
     }
-    logpath = g_build_filename(d->dir, "pipewire.log", NULL);
     if (g_file_get_contents(logpath, &log_text, NULL, NULL) && *log_text) {
         g_printerr(TEST ": the daemon's log:\n%.2048s\n", log_text);
     }
-    removed = dir_remove(d->dir);
     if (d->watcher > 0) {
         if (write(d->watch_fd, "x", 1) != 1) {
             /* At the pipe's end the watcher does the stop again. */
@@ -349,10 +380,20 @@ static void daemon_stop(Daemon *d)
         waitpid(d->watcher, NULL, 0);
         d->watcher = 0;
     }
-    g_printerr(TEST ": the daemon (pid %d) ended (%s %d), %s %s\n", pid,
+    g_printerr(TEST ": the daemon (pid %d) ended (%s %d)\n", pid,
                WIFSIGNALED(status) ? "signal" : "status",
-               WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status),
-               d->dir, removed ? "removed" : "LEFT BEHIND");
+               WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+}
+
+/* Stop the daemon at the test's end, and say that it is gone. */
+static void daemon_stop(Daemon *d)
+{
+    if (!d->dir) {
+        return;
+    }
+    daemon_halt(d);
+    g_printerr(TEST ": %s %s\n", d->dir,
+               dir_remove(d->dir) ? "removed" : "LEFT BEHIND");
 }
 
 /* HDA playback, on ich9-intel-hda and hda-output. */
@@ -416,14 +457,15 @@ static void hda_run(Hda *h, bool run)
     }
 }
 
-static void hda_start(Hda *h)
+static void hda_start_with(Hda *h, const char *more)
 {
     uint64_t bdl, buf;
     int64_t t0 = g_get_monotonic_time();
 
     h->qs = qtest_pc_boot("-machine q35 -audiodev pipewire,id=snd0 "
                           "-device ich9-intel-hda,id=hda,addr=0x1b "
-                          "-device hda-output,bus=hda.0,audiodev=snd0");
+                          "-device hda-output,bus=hda.0,audiodev=snd0 %s",
+                          more);
     h->start_ms = (g_get_monotonic_time() - t0) / 1000;
     g_printerr(TEST ": QEMU started and answered the test in %" PRId64
                " ms\n", h->start_ms);
@@ -452,6 +494,11 @@ static void hda_start(Hda *h)
     qpci_io_writel(h->dev, h->bar, HDA_SD_BDLPL, (uint32_t)bdl);
     qpci_io_writel(h->dev, h->bar, HDA_SD_BDLPU, bdl >> 32);
     hda_run(h, true);
+}
+
+static void hda_start(Hda *h)
+{
+    hda_start_with(h, "");
 }
 
 /* Advance the VM ms of virtual time, adding up how far the DMA moved. */
@@ -571,6 +618,119 @@ static void test_hda_no_answer(void)
     hda_end(&h);
 }
 
+/*
+ * How many times a stream of QEMU's was made on a daemon, which pauses each
+ * as it has made it, by QEMU's trace of its streams' states.
+ */
+static int streams_made(const char *trace)
+{
+    g_autofree char *text = NULL;
+    int n = 0;
+
+    if (g_file_get_contents(trace, &text, NULL, NULL)) {
+        for (char *at = text; (at = strstr(at, "stream state: paused")); at++) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Run the VM, 100 ms at a time, until the daemon has made N streams. */
+static bool hda_wait_streams(Hda *h, const char *trace, int n)
+{
+    int64_t deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+    while (streams_made(trace) < n) {
+        if (g_get_monotonic_time() > deadline) {
+            return false;
+        }
+        hda_step(h, 100);
+        g_usleep(20 * 1000);
+    }
+    return true;
+}
+
+/*
+ * The daemon ends as the guest plays, and starts again: the guest's sound
+ * goes on at the rate, and reaches the new daemon by itself. One that ends
+ * between two sounds is reached as the second begins.
+ */
+static void test_hda_daemon_again(void)
+{
+    Hda h = { 0 };
+    g_autofree char *trace = NULL;
+    g_autofree char *more = NULL;
+    int64_t before;
+
+    if (!daemon_ensure(&pwd_again)) {
+        g_test_skip("no pipewire binary on PATH");
+        return;
+    }
+    trace = g_build_filename(pwd_again.dir, "qemu.trace", NULL);
+    more = g_strdup_printf("-D %s -trace pw_state_changed", trace);
+    hda_start_with(&h, more);
+    g_assert_true(hda_wait_streams(&h, trace, 1));
+
+    /* As it plays. */
+    daemon_halt(&pwd_again);
+    hda_step(&h, GRACE_MS + 500);
+    before = h.total;
+    hda_step(&h, 1000);
+    g_printerr(TEST ": daemon-again: DMA moved %" PRId64 " bytes in 1 s "
+               "without a daemon (%" PRId64 " at the rate)\n",
+               h.total - before, rate_bytes(1000));
+    g_assert_cmpint(h.total - before, >=, rate_bytes(1000) * 9 / 10);
+    daemon_run(&pwd_again);
+    g_assert_true(hda_wait_streams(&h, trace, 2));
+
+    /* Between two sounds. */
+    hda_run(&h, false);
+    hda_step(&h, 100);
+    daemon_halt(&pwd_again);
+    daemon_run(&pwd_again);
+    hda_run(&h, true);
+    g_assert_true(hda_wait_streams(&h, trace, 3));
+    g_printerr(TEST ": daemon-again: %d streams made on 3 daemons\n",
+               streams_made(trace));
+
+    hda_end(&h);
+}
+
+/* Whether QEMU says at its start that the daemon has no output device. */
+static bool says_no_output(Daemon *d)
+{
+    Hda h = { 0 };
+    g_autofree char *errors = g_build_filename(d->dir, "qemu.err", NULL);
+    /* The shell that starts QEMU reads this. */
+    g_autofree char *more = g_strdup_printf("2> %s", errors);
+    g_autofree char *text = NULL;
+
+    hda_start_with(&h, more);
+    hda_end(&h);
+    g_assert_true(g_file_get_contents(errors, &text, NULL, NULL));
+    g_printerr(TEST ": beside %s: %s\n", d->sink ? d->sink : "no sink",
+               *text ? text : "QEMU said nothing");
+    return strstr(text, "pipewire: no sound output device");
+}
+
+/*
+ * A guest whose sound plays nowhere is told of at QEMU's start: beside a
+ * daemon with no sink and one with PipeWire's own stand-in, and not beside
+ * one with an output.
+ */
+static void test_no_output(void)
+{
+    if (!daemon_ensure(&pwd)) {
+        g_test_skip("no pipewire binary on PATH");
+        return;
+    }
+    g_assert_true(says_no_output(&pwd));
+    g_assert_true(daemon_ensure(&pwd_dummy));
+    g_assert_true(says_no_output(&pwd_dummy));
+    g_assert_true(daemon_ensure(&pwd_sink));
+    g_assert_false(says_no_output(&pwd_sink));
+}
+
 /* virtio-sound capture, on an input-only virtio-sound-pci. */
 
 #define SND_PERIOD  4800
@@ -586,16 +746,19 @@ typedef struct {
     int64_t total;
     int64_t completed;
     bool silent;
+    /* What was captured, where the case set it. */
+    GByteArray *heard;
     /* The virtual clock when the stream was started. */
     int64_t start_ns;
 } Snd;
 
-static void snd_ctrl(Snd *s, const void *req, size_t len)
+/* Send a request, for the device's status. */
+static uint32_t snd_ask(Snd *s, const void *req, size_t len)
 {
     QTestState *qts = s->qs->qts;
     uint64_t r = guest_alloc(&s->qs->alloc, len);
     uint64_t resp = guest_alloc(&s->qs->alloc, sizeof(struct virtio_snd_hdr));
-    uint32_t head;
+    uint32_t head, status;
 
     qtest_memwrite(qts, r, req, len);
     head = qvirtqueue_add(qts, s->ctrl, r, len, false, true);
@@ -604,9 +767,15 @@ static void snd_ctrl(Snd *s, const void *req, size_t len)
     qvirtqueue_kick(qts, &s->dev->vdev, s->ctrl, head);
     qvirtio_wait_used_elem(qts, &s->dev->vdev, s->ctrl, head, NULL,
                            10 * G_USEC_PER_SEC);
-    g_assert_cmphex(qtest_readl(qts, resp), ==, VIRTIO_SND_S_OK);
+    status = qtest_readl(qts, resp);
     guest_free(&s->qs->alloc, r);
     guest_free(&s->qs->alloc, resp);
+    return status;
+}
+
+static void snd_ctrl(Snd *s, const void *req, size_t len)
+{
+    g_assert_cmphex(snd_ask(s, req, len), ==, VIRTIO_SND_S_OK);
 }
 
 static void snd_pcm(Snd *s, uint32_t code)
@@ -619,7 +788,7 @@ static void snd_pcm(Snd *s, uint32_t code)
     snd_ctrl(s, &req, sizeof(req));
 }
 
-static void snd_start(Snd *s)
+static void snd_start(Snd *s, const char *driver, uint8_t format)
 {
     QTestState *qts;
     QPCIAddress addr = { .devfn = QPCI_DEVFN(8, 0) };
@@ -629,14 +798,14 @@ static void snd_start(Snd *s)
         .buffer_bytes = cpu_to_le32(SND_BUFFERS * SND_PERIOD),
         .period_bytes = cpu_to_le32(SND_PERIOD),
         .channels = 2,
-        .format = VIRTIO_SND_PCM_FMT_S16,
+        .format = format,
         .rate = VIRTIO_SND_PCM_RATE_48000,
-    };
+    }, none = params;
 
-    s->qs = qtest_pc_boot("-machine q35 -audiodev pipewire,id=snd0 "
+    s->qs = qtest_pc_boot("-machine q35 -audiodev %s,id=snd0 "
                           "-device virtio-sound-pci,id=audioin,"
                           "audiodev=snd0,addr=0x8,streams=1,"
-                          "input-streams=1");
+                          "input-streams=1", driver);
     qts = s->qs->qts;
     s->dev = virtio_pci_new(s->qs->pcibus, &addr);
     g_assert_nonnull(s->dev);
@@ -648,6 +817,13 @@ static void snd_start(Snd *s)
                                VIRTIO_SND_VQ_CONTROL);
     s->rx = qvirtqueue_setup(&s->dev->vdev, &s->qs->alloc, VIRTIO_SND_VQ_RX);
     qvirtio_set_driver_ok(&s->dev->vdev);
+
+    /* Periods, or a buffer, of no bytes are refused, and no more happens. */
+    none.period_bytes = 0;
+    g_assert_cmphex(snd_ask(s, &none, sizeof(none)), ==, VIRTIO_SND_S_BAD_MSG);
+    none = params;
+    none.buffer_bytes = 0;
+    g_assert_cmphex(snd_ask(s, &none, sizeof(none)), ==, VIRTIO_SND_S_BAD_MSG);
 
     snd_ctrl(s, &params, sizeof(params));
     snd_pcm(s, VIRTIO_SND_R_PCM_PREPARE);
@@ -705,6 +881,9 @@ static void snd_step(Snd *s, int64_t ms)
             for (int b = 0; b < SND_PERIOD; b++) {
                 s->silent &= data[b] == 0;
             }
+            if (s->heard) {
+                g_byte_array_append(s->heard, data, SND_PERIOD);
+            }
             qtest_memset(qts, s->data[i], 0xa5, SND_PERIOD);
             s->total += SND_PERIOD;
             s->completed++;
@@ -734,7 +913,7 @@ static void test_snd_capture(void)
         g_test_skip("no pipewire binary on PATH");
         return;
     }
-    snd_start(&s);
+    snd_start(&s, "pipewire", VIRTIO_SND_PCM_FMT_S16);
 
     snd_step(&s, GRACE_MS - 100);
     at_1900 = s.completed;
@@ -764,6 +943,84 @@ static void test_snd_capture(void)
     snd_end(&s);
 }
 
+/*
+ * A backend that opens no voice for the capture, as wav, which records
+ * nothing: the guest's buffers complete with silence at the rate all the same.
+ */
+static void test_snd_no_host_voice(void)
+{
+    Snd s = { 0 };
+
+    snd_start(&s, "wav", VIRTIO_SND_PCM_FMT_S16);
+    snd_step(&s, 1000);
+    g_printerr(TEST ": no host voice: %" PRId64 " bytes in 1 s (%" PRId64
+               " at the rate), %s\n", s.total, rate_bytes(1000),
+               s.silent ? "all silence" : "NOT SILENCE");
+    g_assert_cmpint(s.total, >=, rate_bytes(1000) * 9 / 10 - SND_PERIOD);
+    g_assert_cmpint(s.total, <=, rate_bytes(1000) * 11 / 10);
+    g_assert_true(s.silent);
+
+    snd_end(&s);
+}
+
+#ifdef CONFIG_AUDIO_ALSA
+/*
+ * A capture voice in the guest's own format gives it the host's samples as
+ * they are, each channel its own. ALSA's file plugin reads them from a file,
+ * as fast as they are asked for.
+ */
+static void test_snd_capture_samples(void)
+{
+    Snd s = { .heard = g_byte_array_new() };
+    g_autofree char *dir = g_dir_make_tmp("qtest-capture-XXXXXX", NULL);
+    g_autofree char *raw = g_build_filename(dir, "host.raw", NULL);
+    g_autofree char *conf = g_build_filename(dir, "alsa.conf", NULL);
+    g_autofree char *text = g_strdup_printf(
+        "pcm.host {\n"
+        "    type file\n"
+        "    slave.pcm { type null }\n"
+        "    file /dev/null\n"
+        "    infile \"%s\"\n"
+        "    format raw\n"
+        "}\n", raw);
+    const int frames = 20 * 48000;
+    g_autofree float *host = g_new(float, 2 * frames);
+    const float *heard;
+    float worst = 0;
+    int n;
+
+    for (int i = 0; i < frames; i++) {
+        /* Values over the whole of full scale, no two channels' alike. */
+        host[2 * i] = (i * INT64_C(7919) % 65521 - 32760) / 32768.0f;
+        host[2 * i + 1] = (i * INT64_C(104729) % 65521 - 32760) / 65536.0f;
+    }
+    g_assert_true(g_file_set_contents(raw, (char *)host,
+                                      2 * frames * sizeof(*host), NULL));
+    g_assert_true(g_file_set_contents(conf, text, -1, NULL));
+    g_setenv("ALSA_CONFIG_PATH", conf, true);
+
+    snd_start(&s, "alsa,in.dev=host,in.fixed-settings=off",
+              VIRTIO_SND_PCM_FMT_FLOAT);
+    snd_step(&s, 500);
+
+    heard = (const float *)s.heard->data;
+    n = s.heard->len / sizeof(*heard);
+    g_assert_cmpint(n, >=, 2 * 48000 * 4 / 10);
+    g_assert_cmpint(n, <=, 2 * frames);
+    for (int i = 0; i < n; i++) {
+        worst = MAX(worst, fabsf(heard[i] - host[i]));
+    }
+    g_printerr(TEST ": capture: %d frames, off the host's by %g at most\n",
+               n / 2, worst);
+    g_assert_cmpfloat(worst, <, 1e-6);
+
+    snd_end(&s);
+    g_unsetenv("ALSA_CONFIG_PATH");
+    g_byte_array_unref(s.heard);
+    g_assert_true(dir_remove(dir));
+}
+#endif
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -782,14 +1039,27 @@ int main(int argc, char **argv)
                            test_hda_playback_again);
             qtest_add_func("/audio-pipewire/hda-output/no-answer",
                            test_hda_no_answer);
+            qtest_add_func("/audio-pipewire/hda-output/daemon-again",
+                           test_hda_daemon_again);
+            qtest_add_func("/audio-pipewire/hda-output/no-output",
+                           test_no_output);
         }
         if (qtest_has_device("virtio-sound-pci")) {
             qtest_add_func("/audio-pipewire/virtio-sound/capture",
                            test_snd_capture);
+            qtest_add_func("/audio-pipewire/virtio-sound/no-host-voice",
+                           test_snd_no_host_voice);
+#ifdef CONFIG_AUDIO_ALSA
+            qtest_add_func("/audio-pipewire/virtio-sound/capture-samples",
+                           test_snd_capture_samples);
+#endif
         }
     }
     ret = g_test_run();
     daemon_stop(&pwd);
     daemon_stop(&pwd_closed);
+    daemon_stop(&pwd_again);
+    daemon_stop(&pwd_sink);
+    daemon_stop(&pwd_dummy);
     return ret;
 }

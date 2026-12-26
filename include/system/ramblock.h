@@ -40,6 +40,8 @@ struct RAMBlock {
     Error *cpr_blocker;
     int fd;
     uint64_t fd_offset;
+    /* @host is hvf_ram_alloc's */
+    bool hvf_ram;
 #ifdef _WIN32
     /*
      * Shared RAM's section (RAM_SHARED): @host is a view of the whole
@@ -68,7 +70,7 @@ struct RAMBlock {
      * offset in the file pages belonging to this ramblock are saved,
      * used only during migration to a file.
      */
-    int64_t bitmap_offset;
+    off_t bitmap_offset;
     uint64_t pages_offset;
 
     /* Bitmap of already received pages.  Only used on destination side. */

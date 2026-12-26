@@ -3352,7 +3352,10 @@
 #     automatically.  (default: 0, since 6.2)
 #
 # @locking: whether to enable file locking.  If set to 'auto', only
-#     enable when Open File Descriptor (OFD) locking API is available
+#     enable when Open File Descriptor (OFD) locking API is available.
+#     On Linux, 'on' also claims a host block device opened for
+#     writing, so that the host can mount neither it nor a partition
+#     of it, and fails where the host uses it (since 11.2).
 #     (default: auto, since 2.10)
 #
 # @drop-cache: invalidate page cache during live migration.  This
@@ -3403,11 +3406,23 @@
 #     writable.  If it is true, this check is skipped.  (since: 11.2,
 #     default: false)
 #
+# Features:
+#
+# @dynamic-auto-read-only: If present, enabled auto-read-only means
+#     that the driver will open the image read-only at first,
+#     dynamically reopen the image file read-write when the first
+#     writer is attached to the node and reopen read-only when the
+#     last writer is detached.  This allows giving QEMU write
+#     permissions only on demand when an operation actually needs
+#     write access.
+#
 # Since: 11.2
 ##
 { 'struct': 'BlockdevOptionsHostDevice',
   'base': 'BlockdevOptionsFile',
-  'data': { '*accept-read-only-device': 'bool' } }
+  'data': { '*accept-read-only-device': 'bool' },
+  'features': [ { 'name': 'dynamic-auto-read-only',
+                  'if': 'CONFIG_POSIX' } ] }
 
 ##
 # @BlockdevOptionsNull:

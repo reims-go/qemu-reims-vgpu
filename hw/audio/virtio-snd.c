@@ -27,6 +27,15 @@
 
 #define MAX_BUFFER_MIB 500
 
+/*
+ * macOS's driver gives the device one address for a queue's used ring and reads
+ * another, 4 KiB further on, where the queue's memory starts near the end of a
+ * 4 KiB page. A queue gets pages of its own, and then the two are one, where
+ * twice its memory is over a page: with an arm64 guest's 16 KiB pages at 256
+ * entries, but at neither 64 nor 128.
+ */
+#define VIRTIO_SND_QUEUE_SIZE 256
+
 #define VIRTIO_SOUND_JACK_DEFAULT 0
 #define VIRTIO_SOUND_STREAM_DEFAULT 2
 #define VIRTIO_SOUND_CHMAP_DEFAULT 0
@@ -74,6 +83,7 @@ static void virtio_snd_process_cmdq(VirtIOSound *s);
 static void virtio_snd_pcm_flush(VirtIOSoundPCMStream *stream);
 static void virtio_snd_pcm_close(VirtIOSoundPCMStream *stream);
 static void virtio_snd_pcm_in_cb(void *data, int available);
+static void virtio_snd_pcm_in_due(void *opaque);
 static size_t virtio_snd_pcm_get_io_msgs_count(VirtIOSoundPCMStream *stream);
 
 /* The stream's id: its index in the device's array of streams. */
@@ -391,7 +401,9 @@ uint32_t virtio_snd_set_pcm_params(VirtIOSound *s,
         return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
     }
 
-    if (le32_to_cpu(params->buffer_bytes)
+    /* A buffer of no bytes would hold the driver's messages for good. */
+    if (!params->buffer_bytes || !params->period_bytes ||
+        le32_to_cpu(params->buffer_bytes)
         % le32_to_cpu(params->period_bytes) != 0) {
         error_report("%s: 5.14.6.6.3.2 period_bytes MUST be a divider of "
                      "buffer_bytes, i.e. buffer_bytes %% period_bytes == 0. "
@@ -710,6 +722,7 @@ static uint32_t virtio_snd_pcm_start_stop(VirtIOSound *s,
         }
 
         stream->state = VIRTIO_SND_PCM_STATE_STARTED;
+        stream->pace = (VirtIOSoundPace) { };
     } else {
         switch (stream->state) {
         case VIRTIO_SND_PCM_STATE_STARTED:
@@ -1312,19 +1325,25 @@ static void virtio_snd_realize(DeviceState *dev, Error **errp)
             ? VIRTIO_SND_D_OUTPUT : VIRTIO_SND_D_INPUT;
         stream->info.channels_min = 1;
         stream->info.channels_max = 2;
+        if (stream->info.direction == VIRTIO_SND_D_INPUT) {
+            stream->due = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                       virtio_snd_pcm_in_due, stream);
+        }
     }
 
     virtio_init(vdev, VIRTIO_ID_SOUND, sizeof(virtio_snd_config));
     virtio_add_feature(&vsnd->features, VIRTIO_F_VERSION_1);
 
     vsnd->queues[VIRTIO_SND_VQ_CONTROL] =
-        virtio_add_queue(vdev, 64, virtio_snd_handle_ctrl);
+        virtio_add_queue(vdev, VIRTIO_SND_QUEUE_SIZE, virtio_snd_handle_ctrl);
     vsnd->queues[VIRTIO_SND_VQ_EVENT] =
-        virtio_add_queue(vdev, 64, virtio_snd_handle_event);
+        virtio_add_queue(vdev, VIRTIO_SND_QUEUE_SIZE, virtio_snd_handle_event);
     vsnd->queues[VIRTIO_SND_VQ_TX] =
-        virtio_add_queue(vdev, 64, virtio_snd_handle_tx_xfer);
+        virtio_add_queue(vdev, VIRTIO_SND_QUEUE_SIZE,
+                         virtio_snd_handle_tx_xfer);
     vsnd->queues[VIRTIO_SND_VQ_RX] =
-        virtio_add_queue(vdev, 64, virtio_snd_handle_rx_xfer);
+        virtio_add_queue(vdev, VIRTIO_SND_QUEUE_SIZE,
+                         virtio_snd_handle_rx_xfer);
     QTAILQ_INIT(&vsnd->cmdq);
     QSIMPLEQ_INIT(&vsnd->invalid);
 }
@@ -1469,6 +1488,63 @@ static inline void return_rx_buffer(VirtIOSoundPCMStream *stream,
     virtio_snd_pcm_buffer_free(buffer);
 }
 
+/*
+ * Complete the full buffers whose time has come, and wait for the next one's.
+ *
+ * @opaque: VirtIOSoundPCMStream stream
+ */
+static void virtio_snd_pcm_in_due(void *opaque)
+{
+    VirtIOSoundPCMStream *stream = opaque;
+    VirtIOSoundPCMBuffer *buffer;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    while ((buffer = QSIMPLEQ_FIRST(&stream->queue)) && buffer->full) {
+        if (buffer->due_ns > now) {
+            timer_mod_ns(stream->due, buffer->due_ns);
+            return;
+        }
+        return_rx_buffer(stream, buffer);
+    }
+}
+
+/*
+ * An input buffer is full: it completes at its due time
+ * (hw/audio/virtio-snd-pace.h), and waits for that no longer than half of
+ * what the empty buffers behind it hold. Where none is left behind it, all go
+ * at once: the sound that comes next needs them back, and
+ * virtio_snd_pcm_in_cb stops the voice where it finds no buffer.
+ *
+ * @stream: VirtIOSoundPCMStream *stream
+ * @buffer: the first of the queue's buffers that was not full
+ */
+static void virtio_snd_pcm_in_full(VirtIOSoundPCMStream *stream,
+                                   VirtIOSoundPCMBuffer *buffer)
+{
+    int64_t second = (int64_t)stream->as.freq * stream->as.nchannels
+                     * audio_format_bits(stream->as.fmt) / 8;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    VirtIOSoundPCMBuffer *next;
+    size_t room = 0;
+
+    for (next = QSIMPLEQ_NEXT(buffer, entry); next;
+         next = QSIMPLEQ_NEXT(next, entry)) {
+        room += iov_size(next->elem->in_sg, next->elem->in_num)
+                - sizeof(virtio_snd_pcm_status);
+    }
+    buffer->full = true;
+    buffer->due_ns = virtio_snd_pace(&stream->pace, now,
+                                     muldiv64(buffer->size,
+                                              NANOSECONDS_PER_SECOND, second),
+                                     muldiv64(room / 2,
+                                              NANOSECONDS_PER_SECOND, second));
+    if (!room) {
+        QSIMPLEQ_FOREACH(next, &stream->queue, entry) {
+            next->due_ns = now;
+        }
+    }
+    virtio_snd_pcm_in_due(stream);
+}
 
 /*
  * audio_be_* input callback.
@@ -1479,7 +1555,7 @@ static inline void return_rx_buffer(VirtIOSoundPCMStream *stream,
 static void virtio_snd_pcm_in_cb(void *data, int available)
 {
     VirtIOSoundPCMStream *stream = data;
-    VirtIOSoundPCMBuffer *buffer;
+    VirtIOSoundPCMBuffer *buffer, *next;
     size_t size, max_size, to_read;
 
     if (QSIMPLEQ_EMPTY(&stream->queue)) {
@@ -1494,14 +1570,16 @@ static void virtio_snd_pcm_in_cb(void *data, int available)
         return;
     }
 
-    while (!QSIMPLEQ_EMPTY(&stream->queue)) {
-        buffer = QSIMPLEQ_FIRST(&stream->queue);
+    QSIMPLEQ_FOREACH_SAFE(buffer, &stream->queue, entry, next) {
         if (!virtio_queue_ready(buffer->vq)) {
             return;
         }
         if (stream->state != VIRTIO_SND_PCM_STATE_STARTED) {
             /* Stream has stopped, so do not perform audio_be_read. */
             return_rx_buffer(stream, buffer);
+            continue;
+        }
+        if (buffer->full) {
             continue;
         }
 
@@ -1513,16 +1591,12 @@ static void virtio_snd_pcm_in_cb(void *data, int available)
         max_size -= sizeof(virtio_snd_pcm_status);
 
         /*
-         * A message completes once its buffer is full, whatever its size
+         * A message completes after its buffer is full, whatever its size
          * against period_bytes: the device MUST NOT complete it before, but
          * at the stream's end (5.14.6.8, Input Stream), where a flush and a
          * stopped stream complete it as it is.
          */
         for (;;) {
-            if (buffer->size >= max_size) {
-                return_rx_buffer(stream, buffer);
-                break;
-            }
             to_read = MIN(max_size - buffer->size, available);
             size = audio_be_read(stream->s->audio_be,
                                     stream->voice.in,
@@ -1535,7 +1609,7 @@ static void virtio_snd_pcm_in_cb(void *data, int available)
             buffer->size += size;
             available -= size;
             if (buffer->size >= max_size) {
-                return_rx_buffer(stream, buffer);
+                virtio_snd_pcm_in_full(stream, buffer);
                 break;
             }
             if (!available) {
@@ -1584,6 +1658,7 @@ static void virtio_snd_unrealize(DeviceState *dev)
                 virtio_snd_pcm_flush(stream);
             }
             virtio_snd_pcm_close(stream);
+            timer_free(stream->due);
         }
     }
     g_free(vsnd->streams);
@@ -1649,6 +1724,9 @@ static void virtio_snd_reset(VirtIODevice *vdev)
         VirtIOSoundPCMBuffer *buffer;
 
         virtio_snd_pcm_close(stream);
+        if (stream->due) {
+            timer_del(stream->due);
+        }
         stream->state = VIRTIO_SND_PCM_STATE_UNINIT;
 
         while ((buffer = QSIMPLEQ_FIRST(&stream->queue))) {
@@ -1688,6 +1766,7 @@ static const TypeInfo virtio_snd_types[] = {
       .parent        = TYPE_VIRTIO_DEVICE,
       .instance_size = sizeof(VirtIOSound),
       .class_init    = virtio_snd_class_init,
+      .secure        = true,
     }
 };
 

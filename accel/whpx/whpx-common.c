@@ -13,12 +13,14 @@
 #include "qemu/accel.h"
 #include "accel/accel-ops.h"
 #include "system/memory.h"
+#include "system/accel-blocker.h"
 #include "system/whpx.h"
 #include "system/cpus.h"
 #include "system/runstate.h"
 #include "qemu/main-loop.h"
 #include "qemu/queue.h"
 #include "qemu/thread.h"
+#include "qemu/timer.h"
 #include "hw/core/boards.h"
 #include "hw/intc/ioapic.h"
 #include "qemu/error-report.h"
@@ -32,6 +34,7 @@
 #include <winerror.h>
 
 #include "system/whpx-internal.h"
+#include "system/whpx-dirty.h"
 #include "system/whpx-accel-ops.h"
 #include "system/whpx-common.h"
 #include "system/whpx-all.h"
@@ -177,75 +180,6 @@ int whpx_first_vcpu_starting(CPUState *cpu)
     return 0;
 }
 
-static void whpx_print_stats(void)
-{
-    const char *env = getenv("REIMS_WHPX_STATS");
-    CPUState *c;
-    uint64_t fast_w = 0, fast_r = 0, slow = 0;
-    uint64_t pio = 0, msr = 0, cpuid = 0, eoi = 0, halt = 0, canceled = 0;
-    uint64_t hv_runtime = 0, hv_io = 0, hv_cpuid = 0, hv_msr = 0;
-    uint64_t hv_other = 0, hv_emul = 0, hv_npf = 0;
-    bool have_hv_counters = false;
-
-    if (!env || env[0] != '1') {
-        return;
-    }
-
-    CPU_FOREACH(c) {
-        AccelCPUState *vc = c->accel;
-        if (!vc) {
-            continue;
-        }
-        fast_w += vc->stats.mmio_fast_write;
-        fast_r += vc->stats.mmio_fast_read;
-        slow += vc->stats.mmio_slow;
-        pio += vc->stats.pio;
-        msr += vc->stats.msr;
-        cpuid += vc->stats.cpuid;
-        eoi += vc->stats.apic_eoi;
-        halt += vc->stats.halt;
-        canceled += vc->stats.canceled;
-
-        if (whp_dispatch.WHvGetVirtualProcessorCounters && whpx_global.partition) {
-            WHV_PROCESSOR_RUNTIME_COUNTERS rt = {};
-            WHV_PROCESSOR_ACTIVITY_COUNTERS act = {};
-            if (SUCCEEDED(whp_dispatch.WHvGetVirtualProcessorCounters(
-                    whpx_global.partition, c->cpu_index,
-                    WHvProcessorCounterSetRuntime, &rt, sizeof(rt), NULL))) {
-                hv_runtime += rt.TotalRuntime100ns;
-                have_hv_counters = true;
-            }
-            if (SUCCEEDED(whp_dispatch.WHvGetVirtualProcessorCounters(
-                    whpx_global.partition, c->cpu_index,
-                    WHvProcessorCounterSetIntercepts, &act, sizeof(act), NULL))) {
-                hv_io += act.IoInstructions.Count;
-                hv_cpuid += act.CpuidInstructions.Count;
-                hv_msr += act.MsrAccesses.Count;
-                hv_other += act.OtherIntercepts.Count;
-                hv_emul += act.EmulatedInstructions.Count;
-                hv_npf += act.NestedPageFaultIntercepts.Count;
-                have_hv_counters = true;
-            }
-        }
-    }
-
-    fprintf(stderr,
-            "[whpx-stats] mmio_fast_w=%" PRIu64 " mmio_fast_r=%" PRIu64
-            " mmio_slow=%" PRIu64 " pio=%" PRIu64 " msr=%" PRIu64
-            " cpuid=%" PRIu64 " apic_eoi=%" PRIu64 " halt=%" PRIu64
-            " canceled=%" PRIu64,
-            fast_w, fast_r, slow, pio, msr, cpuid, eoi, halt, canceled);
-    if (have_hv_counters) {
-        fprintf(stderr,
-                " hv_rt_ms=%" PRIu64 " hv_io=%" PRIu64 " hv_cpuid=%" PRIu64
-                " hv_msr=%" PRIu64 " hv_other=%" PRIu64 " hv_emul=%" PRIu64
-                " hv_npf=%" PRIu64,
-                hv_runtime / 10000, hv_io, hv_cpuid, hv_msr,
-                hv_other, hv_emul, hv_npf);
-    }
-    fprintf(stderr, "\n");
-}
-
 /*
  * This function is called when the last VCPU has finished running.
  * It is used to remove any previously set breakpoints from memory.
@@ -253,7 +187,6 @@ static void whpx_print_stats(void)
 int whpx_last_vcpu_stopping(CPUState *cpu)
 {
     whpx_apply_breakpoints(whpx_global.breakpoints.breakpoints, cpu, false);
-    whpx_print_stats();
     return 0;
 }
 
@@ -419,9 +352,10 @@ typedef struct WhpxMappedAhead {
     QSLIST_ENTRY(WhpxMappedAhead) next;
 } WhpxMappedAhead;
 
-static QSLIST_HEAD(, WhpxMappedAhead) whpx_mapped_ahead =
+typedef QSLIST_HEAD(, WhpxMappedAhead) WhpxAheadList;
+static WhpxAheadList whpx_mapped_ahead =
     QSLIST_HEAD_INITIALIZER(whpx_mapped_ahead);
-static QSLIST_HEAD(, WhpxMappedAhead) whpx_unmapped_ahead =
+static WhpxAheadList whpx_unmapped_ahead =
     QSLIST_HEAD_INITIALIZER(whpx_unmapped_ahead);
 static QemuMutex whpx_mapped_ahead_lock;
 
@@ -431,18 +365,20 @@ static void __attribute__((__constructor__)) whpx_mapped_ahead_init(void)
 }
 
 /*
- * Takes the entry a device mapped ahead for exactly @gpa, @size and @host, if
- * any: true where the listener's map of that section is already done.
+ * Takes the entry for exactly @gpa, @size and @host off @list, if any: true
+ * where the listener's map or unmap of that section is already done. An unmap
+ * ahead has no host address: NULL.
  */
-static bool whpx_take_mapped_ahead(uint64_t gpa, uint64_t size, void *host)
+static bool whpx_take_ahead(WhpxAheadList *list, uint64_t gpa, uint64_t size,
+                            void *host)
 {
     WhpxMappedAhead *m;
     bool found = false;
 
     qemu_mutex_lock(&whpx_mapped_ahead_lock);
-    QSLIST_FOREACH(m, &whpx_mapped_ahead, next) {
+    QSLIST_FOREACH(m, list, next) {
         if (m->gpa == gpa && m->size == size && m->host == host) {
-            QSLIST_REMOVE(&whpx_mapped_ahead, m, WhpxMappedAhead, next);
+            QSLIST_REMOVE(list, m, WhpxMappedAhead, next);
             g_free(m);
             found = true;
             break;
@@ -479,31 +415,9 @@ void whpx_unmap_ahead(uint64_t gpa, uint64_t size, void *host)
 {
     struct whpx_state *whpx = &whpx_global;
 
-    if (whpx_take_mapped_ahead(gpa, size, host)) {
+    if (whpx_take_ahead(&whpx_mapped_ahead, gpa, size, host)) {
         whp_dispatch.WHvUnmapGpaRange(whpx->partition, gpa, size);
     }
-}
-
-/*
- * Takes the entry a device unmapped ahead for exactly @gpa and @size, if any:
- * true where the listener's unmap of that section is already done.
- */
-static bool whpx_take_unmapped_ahead(uint64_t gpa, uint64_t size)
-{
-    WhpxMappedAhead *m;
-    bool found = false;
-
-    qemu_mutex_lock(&whpx_mapped_ahead_lock);
-    QSLIST_FOREACH(m, &whpx_unmapped_ahead, next) {
-        if (m->gpa == gpa && m->size == size) {
-            QSLIST_REMOVE(&whpx_unmapped_ahead, m, WhpxMappedAhead, next);
-            g_free(m);
-            found = true;
-            break;
-        }
-    }
-    qemu_mutex_unlock(&whpx_mapped_ahead_lock);
-    return found;
 }
 
 bool whpx_unmap_before_del(uint64_t gpa, uint64_t size)
@@ -529,7 +443,7 @@ bool whpx_unmap_before_del(uint64_t gpa, uint64_t size)
     qemu_mutex_unlock(&whpx_mapped_ahead_lock);
     hr = whp_dispatch.WHvUnmapGpaRange(whpx->partition, gpa, size);
     if (FAILED(hr)) {
-        whpx_take_unmapped_ahead(gpa, size);
+        whpx_take_ahead(&whpx_unmapped_ahead, gpa, size, NULL);
         return false;
     }
     return true;
@@ -561,6 +475,61 @@ int whpx_populate(uint64_t gpa, uint64_t size)
     return FAILED(hr) ? -EIO : 0;
 }
 
+/*
+ * Whether @section's pages are to be tracked: its region logs for a display
+ * (DIRTY_MEMORY_VGA), it is RAM the guest writes, and the host can track and
+ * says in time what it tracked.
+ * Migration's log asks for no tracking: it covers all of the guest's RAM, and
+ * a VM on WHPX migrates only while it is stopped.
+ */
+static bool whpx_tracks(MemoryRegionSection *section)
+{
+    MemoryRegion *mr = section->mr;
+
+    return whpx_global.dirty_tracking && !whpx_global.dirty_queries_stopped &&
+           memory_region_is_ram(mr) &&
+           !mr->readonly && !mr->rom_device &&
+           memory_region_is_logging(mr, DIRTY_MEMORY_VGA);
+}
+
+/* Marks all of @section written, for the clients its region logs for. */
+static void whpx_set_section_dirty(MemoryRegionSection *section)
+{
+    memory_region_set_dirty(section->mr, section->offset_within_region,
+                            int128_get64(section->size));
+}
+
+/*
+ * Maps @size bytes at @gpa over @mem, in place of any mapping there, tracking
+ * the pages the guest writes where @track. Where Hyper-V refuses to track
+ * them it maps them without, and no range is tracked or asked about from then
+ * on: whpx_log_sync counts every page as written, as on a host that can't
+ * track.
+ */
+static void whpx_map_gpa_range(uint64_t gpa, uint64_t size, void *mem,
+                               WHV_MAP_GPA_RANGE_FLAGS flags, bool track)
+{
+    struct whpx_state *whpx = &whpx_global;
+    HRESULT hr;
+
+    if (track) {
+        hr = whp_dispatch.WHvMapGpaRange(
+            whpx->partition, mem, gpa, size,
+            flags | WHvMapGpaRangeFlagTrackDirtyPages);
+        if (SUCCEEDED(hr)) {
+            return;
+        }
+        whpx->dirty_tracking = false;
+        warn_report("WHPX: Hyper-V refused to track the pages the guest "
+                    "writes, hr=%08lx; every page counts as written", hr);
+    }
+    hr = whp_dispatch.WHvMapGpaRange(whpx->partition, mem, gpa, size, flags);
+    if (FAILED(hr)) {
+        error_report("WHPX: failed to map GPA range");
+        abort();
+    }
+}
+
 static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
 {
     struct whpx_state *whpx = &whpx_global;
@@ -589,7 +558,7 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
 
     if (!add) {
         /* A device unmapped it ahead, outside the BQL: the unmap is done. */
-        if (whpx_take_unmapped_ahead(gva, size)) {
+        if (whpx_take_ahead(&whpx_unmapped_ahead, gva, size, NULL)) {
             return;
         }
         hr = whp_dispatch.WHvUnmapGpaRange(whpx->partition,
@@ -597,6 +566,10 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
         if (FAILED(hr)) {
             error_report("WHPX: failed to unmap GPA range");
             abort();
+        }
+        /* The unmap dropped what was tracked since the last query. */
+        if (whpx_tracks(section)) {
+            whpx_set_section_dirty(section);
         }
         return;
     }
@@ -606,16 +579,46 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
     mem = memory_region_get_ram_ptr(area) + section->offset_within_region;
 
     /* A device mapped it ahead, outside the BQL: the map is done. */
-    if (writable && whpx_take_mapped_ahead(gva, size, mem)) {
+    if (writable && whpx_take_ahead(&whpx_mapped_ahead, gva, size, mem) &&
+        !whpx_tracks(section)) {
         return;
     }
 
-    hr = whp_dispatch.WHvMapGpaRange(whpx->partition,
-         mem, gva, size, flags);
-    if (FAILED(hr)) {
-        error_report("WHPX: failed to map GPA range");
-        abort();
+    whpx_map_gpa_range(gva, size, mem, flags, whpx_tracks(section));
+}
+
+/*
+ * Maps @section, which is mapped, again in place, to start or stop tracking
+ * the pages the guest writes: only a mapping carries the tracking. Hyper-V
+ * documents that the new mapping replaces the old, not that a VCPU can't
+ * exit on the range meanwhile, and the emulator that exit would reach knows
+ * few of the instructions that write a framebuffer. So no VCPU runs while
+ * the range is mapped again: accel_ioctl_inhibit_begin waits until each has
+ * left WHvRunVirtualProcessor. The memory behind the mapping stays the same,
+ * so no write is lost.
+ */
+static void whpx_set_tracking(MemoryRegionSection *section, bool track)
+{
+    MemoryRegion *mr = section->mr;
+    uint64_t page_size = qemu_real_host_page_size();
+    uint64_t gpa = section->offset_within_address_space;
+    uint64_t size = int128_get64(section->size);
+
+    if (!whpx_global.dirty_tracking ||
+        (track && whpx_global.dirty_queries_stopped) ||
+        !memory_region_is_ram(mr) ||
+        mr->readonly || mr->rom_device ||
+        !QEMU_IS_ALIGNED(size, page_size) || !QEMU_IS_ALIGNED(gpa, page_size)) {
+        return;
     }
+
+    accel_ioctl_inhibit_begin();
+    whpx_map_gpa_range(gpa, size,
+                       memory_region_get_ram_ptr(mr) +
+                       section->offset_within_region,
+                       WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite |
+                       WHvMapGpaRangeFlagExecute, track);
+    accel_ioctl_inhibit_end();
 }
 
 static void whpx_region_add(MemoryListener *listener,
@@ -638,129 +641,86 @@ static void whpx_transaction_commit(MemoryListener *listener)
 {
 }
 
+static void whpx_log_start(MemoryListener *listener,
+                           MemoryRegionSection *section, int old, int new)
+{
+    if ((new & ~old) & (1 << DIRTY_MEMORY_VGA)) {
+        whpx_set_tracking(section, true);
+    }
+}
+
+static void whpx_log_stop(MemoryListener *listener,
+                          MemoryRegionSection *section, int old, int new)
+{
+    if ((old & ~new) & (1 << DIRTY_MEMORY_VGA)) {
+        whpx_set_tracking(section, false);
+        /* What was tracked since the last query, for a log that goes on. */
+        whpx_set_section_dirty(section);
+    }
+}
+
+/*
+ * Marks the pages of @section the guest wrote since the last query, which the
+ * query clears in Hyper-V. False where Hyper-V tracks none of them.
+ *
+ * Where queries cost the host too much, this one's answer still counts and no
+ * other is asked for: from the next sync on every page counts as written, as
+ * on a host that tracks none, so no write goes missing between the two. The
+ * mapping keeps its flag until the log stops, as nothing reads it any more.
+ */
+static bool whpx_sync_tracked(MemoryRegionSection *section)
+{
+    uint64_t page_size = qemu_real_host_page_size();
+    uint64_t size = int128_get64(section->size);
+    uint64_t pages = size / page_size;
+    uint64_t bytes = DIV_ROUND_UP(pages, 64) * sizeof(uint64_t);
+    uint64_t first, end = 0;
+    g_autofree uint64_t *bitmap = NULL;
+    int64_t now, took;
+    HRESULT hr;
+
+    if (!whpx_tracks(section)) {
+        return false;
+    }
+
+    bitmap = g_malloc0(bytes);
+    took = get_clock();
+    hr = whp_dispatch.WHvQueryGpaRangeDirtyBitmap(
+        whpx_global.partition, section->offset_within_address_space, size,
+        bitmap, bytes);
+    now = get_clock();
+    took = now - took;
+    if (whpx_dirty_query_too_slow(&whpx_global.dirty_query_last_slow, now,
+                                  took)) {
+        whpx_global.dirty_queries_stopped = true;
+        warn_report("WHPX: Hyper-V took %.1f ms to say which pages of the "
+                    "screen the guest wrote, not for the first time: every "
+                    "page counts as written from now on", took / 1e6);
+    }
+    if (FAILED(hr)) {
+        warn_report_once("WHPX: failed to query the pages the guest wrote, "
+                         "hr=%08lx; every page counts as written", hr);
+        return false;
+    }
+
+    while (whpx_dirty_next_run(bitmap, pages, end, &first, &end)) {
+        memory_region_set_dirty(section->mr,
+                                section->offset_within_region +
+                                first * page_size,
+                                (end - first) * page_size);
+    }
+    return true;
+}
+
 static void whpx_log_sync(MemoryListener *listener,
                          MemoryRegionSection *section)
 {
-    MemoryRegion *mr = section->mr;
-
-    if (!memory_region_is_ram(mr) || !runstate_is_running()) {
+    if (!memory_region_is_ram(section->mr) || whpx_sync_tracked(section) ||
+        !runstate_is_running()) {
         return;
     }
 
-    memory_region_set_dirty(mr, 0, int128_get64(section->size));
-}
-
-static void whpx_build_doorbell_match(MemoryRegionSection *section,
-                                      bool match_data, uint64_t data,
-                                      WHV_DOORBELL_MATCH_DATA *match,
-                                      bool *valid)
-{
-    uint64_t size = int128_get64(section->size);
-
-    memset(match, 0, sizeof(*match));
-    if (size > 8) {
-        *valid = false;
-        return;
-    }
-
-    match->GuestAddress = section->offset_within_address_space;
-    match->Value = match_data ? data : 0;
-    match->Length = (UINT32)size;
-    match->MatchOnValue = match_data ? 1 : 0;
-    match->MatchOnLength = (size > 0 && size <= 8) ? 1 : 0;
-    *valid = true;
-}
-
-static bool whpx_doorbell_same_match(const WHV_DOORBELL_MATCH_DATA *a,
-                                     const WHV_DOORBELL_MATCH_DATA *b)
-{
-    return a->Value == b->Value &&
-           a->Length == b->Length &&
-           a->MatchOnValue == b->MatchOnValue &&
-           a->MatchOnLength == b->MatchOnLength;
-}
-
-static bool whpx_doorbell_equal(const WHV_DOORBELL_MATCH_DATA *a,
-                                const WHV_DOORBELL_MATCH_DATA *b)
-{
-    return a->GuestAddress == b->GuestAddress &&
-           whpx_doorbell_same_match(a, b);
-}
-
-static void whpx_mem_ioeventfd_add(MemoryListener *listener,
-                                   MemoryRegionSection *section,
-                                   bool match_data, uint64_t data,
-                                   EventNotifier *e)
-{
-    struct whpx_state *whpx = &whpx_global;
-    WHV_DOORBELL_MATCH_DATA match;
-    bool valid = false;
-    HRESULT hr;
-
-    if (!whpx->partition || !whp_dispatch.WHvRegisterPartitionDoorbellEvent) {
-        return;
-    }
-
-    whpx_build_doorbell_match(section, match_data, data, &match, &valid);
-    if (!valid) {
-        return;
-    }
-
-    for (unsigned i = 0; i < whpx->nr_doorbells; i++) {
-        if (whpx_doorbell_equal(&whpx->doorbells[i], &match)) {
-            return;
-        }
-        /*
-         * Win10 1904x WinHvPlatform.dll keys its doorbell map without
-         * GuestAddress and FailFasts (0xc0000409) on duplicate match tuples.
-         * Keep userspace dispatch active for secondary queues.
-         */
-        if (whpx->doorbell_unique_match_bug &&
-            whpx_doorbell_same_match(&whpx->doorbells[i], &match)) {
-            return;
-        }
-    }
-
-    hr = whp_dispatch.WHvRegisterPartitionDoorbellEvent(
-        whpx->partition, &match, event_notifier_get_handle(e));
-    if (FAILED(hr)) {
-        /* Userspace memory_region_dispatch_write_eventfds remains active. */
-        return;
-    }
-
-    if (whpx->nr_doorbells == whpx->cap_doorbells) {
-        whpx->cap_doorbells = whpx->cap_doorbells ? whpx->cap_doorbells * 2 : 16;
-        whpx->doorbells = g_renew(WHV_DOORBELL_MATCH_DATA, whpx->doorbells,
-                                  whpx->cap_doorbells);
-    }
-    whpx->doorbells[whpx->nr_doorbells++] = match;
-}
-
-static void whpx_mem_ioeventfd_del(MemoryListener *listener,
-                                   MemoryRegionSection *section,
-                                   bool match_data, uint64_t data,
-                                   EventNotifier *e)
-{
-    struct whpx_state *whpx = &whpx_global;
-    WHV_DOORBELL_MATCH_DATA match;
-    bool valid = false;
-
-    if (!whpx->partition || !whp_dispatch.WHvUnregisterPartitionDoorbellEvent) {
-        return;
-    }
-
-    whpx_build_doorbell_match(section, match_data, data, &match, &valid);
-    if (!valid) {
-        return;
-    }
-
-    for (unsigned i = 0; i < whpx->nr_doorbells; i++) {
-        if (whpx_doorbell_equal(&whpx->doorbells[i], &match)) {
-            whpx->doorbells[i] = whpx->doorbells[--whpx->nr_doorbells];
-            whp_dispatch.WHvUnregisterPartitionDoorbellEvent(whpx->partition, &match);
-            return;
-        }
-    }
+    whpx_set_section_dirty(section);
 }
 
 static MemoryListener whpx_memory_listener = {
@@ -769,14 +729,19 @@ static MemoryListener whpx_memory_listener = {
     .commit = whpx_transaction_commit,
     .region_add = whpx_region_add,
     .region_del = whpx_region_del,
+    .log_start = whpx_log_start,
+    .log_stop = whpx_log_stop,
     .log_sync = whpx_log_sync,
-    .eventfd_add = whpx_mem_ioeventfd_add,
-    .eventfd_del = whpx_mem_ioeventfd_del,
+    /* Hyper-V walks the range a query names, and a display's region is large */
+    .log_sync_part = true,
     .priority = MEMORY_LISTENER_PRIORITY_ACCEL,
 };
 
-void whpx_memory_init(void)
+void whpx_memory_init(const WHV_CAPABILITY_FEATURES *features)
 {
+    whpx_global.dirty_tracking = features->DirtyPageTracking &&
+                                 whp_dispatch.WHvQueryGpaRangeDirtyBitmap;
+    accel_blocker_init();
     memory_listener_register(&whpx_memory_listener, &address_space_memory);
 }
 
@@ -820,8 +785,6 @@ static bool load_whp_dispatch_fns(HMODULE *handle,
     case WINHV_PLATFORM_FNS_SUPPLEMENTAL:
         WHP_LOAD_LIB(WINHV_PLATFORM_DLL, hLib)
         LIST_WINHVPLATFORM_FUNCTIONS_SUPPLEMENTAL(WHP_LOAD_FIELD_OPTIONAL)
-        whpx_global.doorbell_unique_match_bug =
-            (GetProcAddress(hLib, "WHvCreateNotificationPort") == NULL);
         break;
     }
 

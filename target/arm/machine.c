@@ -593,7 +593,12 @@ static bool pmsav7_rgnr_vmstate_validate(void *opaque, int version_id)
 {
     ARMCPU *cpu = opaque;
 
-    return cpu->env.pmsav7.rnr[M_REG_NS] < cpu->pmsav7_dregion;
+    /*
+     * Check MPU_RNR in-bounds. If no MPU, we still migrate this field
+     * but number of regions == 0 and MPU_RNR is RAZ/WI so also 0
+     */
+    return cpu->env.pmsav7.rnr[M_REG_NS] < cpu->pmsav7_dregion ||
+        (cpu->pmsav7_dregion == 0 && cpu->env.pmsav7.rnr[M_REG_NS] == 0);
 }
 
 static const VMStateDescription vmstate_pmsav7 = {
@@ -693,14 +698,25 @@ static bool s_rnr_vmstate_validate(void *opaque, int version_id)
 {
     ARMCPU *cpu = opaque;
 
-    return cpu->env.pmsav7.rnr[M_REG_S] < cpu->pmsav7_dregion;
+    /*
+     * Check MPU_RNR in-bounds. If no MPU, we still migrate this field
+     * but number of regions == 0 and MPU_RNR is RAZ/WI so also 0
+     */
+    return cpu->env.pmsav7.rnr[M_REG_S] < cpu->pmsav7_dregion ||
+        (cpu->pmsav7_dregion == 0 && cpu->env.pmsav7.rnr[M_REG_S] == 0);
 }
 
 static bool sau_rnr_vmstate_validate(void *opaque, int version_id)
 {
     ARMCPU *cpu = opaque;
 
-    return cpu->env.sau.rnr < cpu->sau_sregion;
+    /*
+     * Check SAU_RNR in-bounds. If no SAU regions are implemented,
+     * we still migrate this field, but number of regions == 0 and
+     * SAU_RNR is RAZ/WI so also 0
+     */
+    return cpu->env.sau.rnr < cpu->sau_sregion ||
+        (cpu->sau_sregion == 0 && cpu->env.sau.rnr == 0);
 }
 
 static bool m_security_needed(void *opaque)
@@ -1101,6 +1117,9 @@ static int cpu_pre_load(void *opaque)
     /* So cpu_post_load() can see if we saw secure-banked-regs-ok */
     cpu->secure_banked_regs_ok = false;
 
+    /* What the source did stays: true if its cpu/pauth-null subsection comes */
+    cpu->pauth_null = false;
+
     return 0;
 }
 
@@ -1324,6 +1343,28 @@ static int cpu_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool pauth_null_needed(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+
+    return cpu->pauth_null;
+}
+
+/*
+ * The guest's pointers have no authentication codes.  A QEMU that knows only
+ * of codes refuses the state for this subsection: each check would fail.
+ */
+static const VMStateDescription vmstate_pauth_null = {
+    .name = "cpu/pauth-null",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = pauth_null_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(pauth_null, ARMCPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_arm_cpu = {
     .name = "cpu",
     .version_id = 22,
@@ -1423,6 +1464,7 @@ const VMStateDescription vmstate_arm_cpu = {
         &vmstate_event,
         &vmstate_fpmr,
         &vmstate_secure_banked_regs_ok,
+        &vmstate_pauth_null,
         NULL
     }
 };

@@ -806,9 +806,11 @@ found:
 
 /* XXX: cache several refcount block clusters ? */
 /* @addend is the absolute value of the addend; if @decrease is set, @addend
- * will be subtracted from the current refcount, otherwise it will be added */
+ * will be subtracted from the current refcount, otherwise it will be added.
+ * The caller makes sure that no table on the disk still refers to a cluster
+ * whose refcount goes down, or uses update_refcount(). */
 static int GRAPH_RDLOCK
-update_refcount(BlockDriverState *bs, int64_t offset, int64_t length,
+change_refcount(BlockDriverState *bs, int64_t offset, int64_t length,
                 uint64_t addend, bool decrease, enum qcow2_discard_type type)
 {
     BDRVQcow2State *s = bs->opaque;
@@ -826,11 +828,6 @@ update_refcount(BlockDriverState *bs, int64_t offset, int64_t length,
         return -EINVAL;
     } else if (length == 0) {
         return 0;
-    }
-
-    if (decrease) {
-        qcow2_cache_set_dependency(bs, s->refcount_block_cache,
-            s->l2_table_cache);
     }
 
     start = start_of_cluster(s, offset);
@@ -932,6 +929,22 @@ fail:
     return ret;
 }
 
+/* change_refcount(), with a refcount that goes down written only after the L2
+ * tables, which may still refer to its cluster on the disk */
+static int GRAPH_RDLOCK
+update_refcount(BlockDriverState *bs, int64_t offset, int64_t length,
+                uint64_t addend, bool decrease, enum qcow2_discard_type type)
+{
+    BDRVQcow2State *s = bs->opaque;
+
+    if (decrease && length > 0) {
+        qcow2_cache_set_dependency(bs, s->refcount_block_cache,
+            s->l2_table_cache);
+    }
+
+    return change_refcount(bs, offset, length, addend, decrease, type);
+}
+
 /*
  * Increases or decreases the refcount of a given cluster.
  *
@@ -1004,6 +1017,21 @@ retry:
             (s->free_cluster_index - nb_clusters) << s->cluster_bits);
 #endif
     return (s->free_cluster_index - nb_clusters) << s->cluster_bits;
+}
+
+/*
+ * Whether the refcount block exists that the next @nb_clusters clusters to be
+ * allocated end in. The search for free clusters may pass over some in use and
+ * so end in a later block; the answer is a hint for a flush, no more.
+ */
+bool qcow2_has_refcount_block(BlockDriverState *bs, uint64_t nb_clusters)
+{
+    BDRVQcow2State *s = bs->opaque;
+    uint64_t i = (s->free_cluster_index + nb_clusters - 1) >>
+                 s->refcount_block_bits;
+
+    return i < s->refcount_table_size &&
+           (s->refcount_table[i] & REFT_OFFSET_MASK);
 }
 
 int64_t qcow2_alloc_clusters(BlockDriverState *bs, uint64_t size)
@@ -1158,20 +1186,33 @@ void qcow2_free_clusters(BlockDriverState *bs,
 /*
  * Free a cluster using its L2 entry (handles clusters of all types, e.g.
  * normal cluster, compressed cluster, etc.)
+ *
+ * The next write may take a host cluster as soon as its refcount is 0, and its
+ * data lands there at once. A crash before the L2 table is on the disk then
+ * leaves the old entry on those bytes, and what the guest had flushed is lost.
+ * So the uses of a compressed cluster, and of one that its entry does not flag
+ * as its own, drop later, with those of replaced clusters. An internal
+ * snapshot holds most of the latter, so there is nothing to discard, and
+ * lowering their refcounts at once would write and flush the L2 tables or the
+ * refcount blocks with s->lock held, for each discard after a write that
+ * allocated and each such write after a discard. The delete of a snapshot that
+ * was cut short leaves others whose one use this is: it writes the refcounts
+ * first, and the flags after them. The caller calls
+ * qcow2_limit_replaced_clusters() once it holds no L2 slice.
  */
 void qcow2_free_any_cluster(BlockDriverState *bs, uint64_t l2_entry,
                             enum qcow2_discard_type type)
 {
     BDRVQcow2State *s = bs->opaque;
     QCow2ClusterType ctype = qcow2_get_cluster_type(bs, l2_entry);
+    uint64_t offset = l2_entry & L2E_OFFSET_MASK;
 
     if (has_data_file(bs)) {
         if (s->discard_passthrough[type] &&
             (ctype == QCOW2_CLUSTER_NORMAL ||
              ctype == QCOW2_CLUSTER_ZERO_ALLOC))
         {
-            bdrv_pdiscard(s->data_file, l2_entry & L2E_OFFSET_MASK,
-                          s->cluster_size);
+            bdrv_pdiscard(s->data_file, offset, s->cluster_size);
         }
         return;
     }
@@ -1179,22 +1220,27 @@ void qcow2_free_any_cluster(BlockDriverState *bs, uint64_t l2_entry,
     switch (ctype) {
     case QCOW2_CLUSTER_COMPRESSED:
         {
-            uint64_t coffset;
+            uint64_t coffset, end;
             int csize;
 
             qcow2_parse_compressed_l2_entry(bs, l2_entry, &coffset, &csize);
-            qcow2_free_clusters(bs, coffset, csize, type);
+            end = coffset + csize;
+            for (coffset = start_of_cluster(s, coffset); coffset < end;
+                 coffset += s->cluster_size) {
+                g_array_append_val(s->replaced, coffset);
+            }
         }
         break;
     case QCOW2_CLUSTER_NORMAL:
     case QCOW2_CLUSTER_ZERO_ALLOC:
-        if (offset_into_cluster(s, l2_entry & L2E_OFFSET_MASK)) {
+        if (offset_into_cluster(s, offset)) {
             qcow2_signal_corruption(bs, false, -1, -1,
                                     "Cannot free unaligned cluster %#llx",
                                     l2_entry & L2E_OFFSET_MASK);
+        } else if (!(l2_entry & QCOW_OFLAG_COPIED)) {
+            g_array_append_val(s->replaced, offset);
         } else {
-            qcow2_free_clusters(bs, l2_entry & L2E_OFFSET_MASK,
-                                s->cluster_size, type);
+            qcow2_free_clusters(bs, offset, s->cluster_size, type);
         }
         break;
     case QCOW2_CLUSTER_ZERO_PLAIN:
@@ -1203,6 +1249,102 @@ void qcow2_free_any_cluster(BlockDriverState *bs, uint64_t l2_entry,
     default:
         abort();
     }
+}
+
+/*
+ * Frees the cluster of @l2_entry, which a write just replaced with a copy, as
+ * qcow2_free_any_cluster(QCOW2_DISCARD_NEVER) does, but drops its refcount
+ * later.
+ *
+ * The new cluster's refcount has to be on the disk before the L2 table that
+ * refers to it, and the old one's may drop there only after that table: with
+ * both changes in the caches the two depend on each other, and the next such
+ * write has to write and flush both with s->lock held. That made every write
+ * to a cluster shared with an internal snapshot flush the file twice. Until
+ * the old refcount drops, the cluster is in use for nothing: a crash leaves
+ * it leaked, as it left the new cluster when it came before the L2 table.
+ */
+void qcow2_free_replaced_cluster(BlockDriverState *bs, uint64_t l2_entry)
+{
+    BDRVQcow2State *s = bs->opaque;
+    QCow2ClusterType ctype = qcow2_get_cluster_type(bs, l2_entry);
+    uint64_t offset = l2_entry & L2E_OFFSET_MASK;
+
+    if (has_data_file(bs) || offset_into_cluster(s, offset) ||
+        (ctype != QCOW2_CLUSTER_NORMAL && ctype != QCOW2_CLUSTER_ZERO_ALLOC)) {
+        qcow2_free_any_cluster(bs, l2_entry, QCOW2_DISCARD_NEVER);
+        return;
+    }
+
+    g_array_append_val(s->replaced, offset);
+}
+
+/* Lets no more than QCOW2_MAX_REPLACED replaced clusters wait. */
+void qcow2_limit_replaced_clusters(BlockDriverState *bs)
+{
+    BDRVQcow2State *s = bs->opaque;
+
+    if (s->replaced->len >= QCOW2_MAX_REPLACED) {
+        /* A failure leaves them for the next time. */
+        qcow2_drop_all_replaced_clusters(bs);
+    }
+}
+
+static void GRAPH_RDLOCK drop_replaced(BlockDriverState *bs, guint nb)
+{
+    BDRVQcow2State *s = bs->opaque;
+    guint i;
+
+    for (i = 0; i < nb; i++) {
+        int ret = change_refcount(bs, g_array_index(s->replaced, uint64_t, i),
+                                  s->cluster_size, 1, true,
+                                  QCOW2_DISCARD_NEVER);
+        if (ret < 0) {
+            fprintf(stderr, "qcow2: a replaced cluster stays in use: %s\n",
+                    strerror(-ret));
+        }
+    }
+    if (nb) {
+        g_array_remove_range(s->replaced, 0, nb);
+    }
+    s->nb_replaced_written = 0;
+}
+
+/*
+ * Drops the refcounts of the replaced clusters that no L2 table on the disk
+ * refers to any more: those of the last qcow2_write_caches(), once a flush of
+ * the file has covered it.
+ */
+void qcow2_drop_replaced_clusters(BlockDriverState *bs)
+{
+    BDRVQcow2State *s = bs->opaque;
+
+    if (s->nb_replaced_written &&
+        (int)(bs->file->bs->flushed_gen - s->replaced_written_gen) >= 0) {
+        drop_replaced(bs, s->nb_replaced_written);
+    }
+}
+
+/*
+ * Drops the refcounts of all replaced clusters, as the image is closed or too
+ * many of them wait. It writes and flushes the L2 tables first.
+ */
+int qcow2_drop_all_replaced_clusters(BlockDriverState *bs)
+{
+    BDRVQcow2State *s = bs->opaque;
+    int ret;
+
+    if (!s->replaced->len) {
+        return 0;
+    }
+
+    ret = qcow2_cache_flush(bs, s->l2_table_cache);
+    if (ret < 0) {
+        return ret;
+    }
+
+    drop_replaced(bs, s->replaced->len);
+    return 0;
 }
 
 void qcow2_discard_cluster(BlockDriverState *bs, uint64_t offset,
@@ -1238,6 +1380,9 @@ int qcow2_write_caches(BlockDriverState *bs)
             return ret;
         }
     }
+
+    s->nb_replaced_written = s->replaced->len;
+    s->replaced_written_gen = qatomic_read(&bs->file->bs->write_gen);
 
     return 0;
 }
@@ -1959,6 +2104,27 @@ check_refcounts_l1(BlockDriverState *bs, BdrvCheckResult *res,
 }
 
 /*
+ * Says what a check finds in the refcounts, but for the repair of a dirty
+ * image as it is opened: lazy refcounts are written as the image is closed, so
+ * after a kill they are off for every cluster written since, which is no
+ * damage and can be a hundred thousand lines.
+ */
+static void G_GNUC_PRINTF(2, 3)
+check_note(BlockDriverState *bs, const char *fmt, ...)
+{
+    BDRVQcow2State *s = bs->opaque;
+    va_list ap;
+
+    if (s->repairing_at_open) {
+        return;
+    }
+
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+}
+
+/*
  * Checks the OFLAG_COPIED flag for all L1 and L2 entries.
  *
  * This function does not print an error message nor does it increment
@@ -2005,9 +2171,9 @@ check_oflag_copied(BlockDriverState *bs, BdrvCheckResult *res, BdrvCheckMode fix
         }
         if ((refcount == 1) != ((l1_entry & QCOW_OFLAG_COPIED) != 0)) {
             res->corruptions++;
-            fprintf(stderr, "%s OFLAG_COPIED L2 cluster: l1_index=%d "
-                    "l1_entry=%" PRIx64 " refcount=%" PRIu64 "\n",
-                    repair ? "Repairing" : "ERROR", i, l1_entry, refcount);
+            check_note(bs, "%s OFLAG_COPIED L2 cluster: l1_index=%d "
+                       "l1_entry=%" PRIx64 " refcount=%" PRIu64 "\n",
+                       repair ? "Repairing" : "ERROR", i, l1_entry, refcount);
             if (repair) {
                 s->l1_table[i] = refcount == 1
                                ? l1_entry |  QCOW_OFLAG_COPIED
@@ -2051,9 +2217,10 @@ check_oflag_copied(BlockDriverState *bs, BdrvCheckResult *res, BdrvCheckMode fix
                 }
                 if ((refcount == 1) != ((l2_entry & QCOW_OFLAG_COPIED) != 0)) {
                     res->corruptions++;
-                    fprintf(stderr, "%s OFLAG_COPIED data cluster: "
-                            "l2_entry=%" PRIx64 " refcount=%" PRIu64 "\n",
-                            repair ? "Repairing" : "ERROR", l2_entry, refcount);
+                    check_note(bs, "%s OFLAG_COPIED data cluster: "
+                               "l2_entry=%" PRIx64 " refcount=%" PRIu64 "\n",
+                               repair ? "Repairing" : "ERROR", l2_entry,
+                               refcount);
                     if (repair) {
                         set_l2_entry(s, l2_table, j,
                                      refcount == 1 ?
@@ -2355,12 +2522,12 @@ compare_refcounts(BlockDriverState *bs, BdrvCheckResult *res,
                 num_fixed = &res->corruptions_fixed;
             }
 
-            fprintf(stderr, "%s cluster %" PRId64 " refcount=%" PRIu64
-                    " reference=%" PRIu64 "\n",
-                   num_fixed != NULL     ? "Repairing" :
-                   refcount1 < refcount2 ? "ERROR" :
-                                           "Leaked",
-                   i, refcount1, refcount2);
+            check_note(bs, "%s cluster %" PRId64 " refcount=%" PRIu64
+                       " reference=%" PRIu64 "\n",
+                       num_fixed != NULL     ? "Repairing" :
+                       refcount1 < refcount2 ? "ERROR" :
+                                               "Leaked",
+                       i, refcount1, refcount2);
 
             if (num_fixed) {
                 ret = update_refcount(bs, i << s->cluster_bits, 1,
@@ -2840,7 +3007,7 @@ qcow2_check_refcounts(BlockDriverState *bs, BdrvCheckResult *res, BdrvCheckMode 
         int fresh_leaks = 0;
         Error *local_err = NULL;
 
-        fprintf(stderr, "Rebuilding refcount structure\n");
+        check_note(bs, "Rebuilding refcount structure\n");
         ret = rebuild_refcount_structure(bs, res, &refcount_table,
                                          &nb_clusters, &local_err);
         if (ret < 0) {
@@ -3138,6 +3305,14 @@ alloc_refblock(BlockDriverState *bs, uint64_t **reftable,
 {
     BDRVQcow2State *s = bs->opaque;
     int64_t offset;
+
+    if (reftable_index == 0 && refblock_empty) {
+        /* The header is in cluster 0 so it must have a non-zero refcount */
+        qcow2_signal_corruption(bs, true, -1, -1,
+                                "first refblock is empty");
+        error_setg(errp, "Image is corrupt (first refblock is empty)");
+        return -EIO;
+    }
 
     if (!refblock_empty && reftable_index >= *reftable_size) {
         uint64_t *new_reftable;
@@ -3450,6 +3625,13 @@ int qcow2_change_refcount_order(BlockDriverState *bs, int refcount_order,
             allocated_reftable_size = new_reftable_size;
         }
     } while (new_allocation);
+
+    /*
+     * This can only happen if the reftable is all zeroes, but the header is
+     * in cluster 0 and must have a non-zero refcount, and we check that in
+     * alloc_refblock().
+     */
+    assert(new_reftable_size != 0);
 
     /* Second, write the new refblocks */
     ret = walk_over_reftable(bs, &new_reftable, &new_reftable_index,

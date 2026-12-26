@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "hw/intc/arm_gicv2m.h"
 #include "hw/intc/arm_gicv3_common.h"
 #include "qemu/error-report.h"
 #include "qemu/module.h"
@@ -615,13 +616,50 @@ static void hvf_gicv3_get(GICv3State *s)
     }
 }
 
+/*
+ * The changes of the SPIs' levels, one at a time: hvf_gicv3_set_irq's, under
+ * the BQL, and hvf_pulse_spi's, on any thread, so that they reach the GIC one
+ * after another as the BQL alone kept them before.
+ */
+static GMutex hvf_spi_lock;
+
 static void hvf_gicv3_set_irq(void *opaque, int irq, int level)
 {
     GICv3State *s = opaque;
     if (irq > s->num_irq) {
         return;
     }
+    g_mutex_lock(&hvf_spi_lock);
     hv_gic_set_spi(GIC_INTERNAL + irq, !!level);
+    g_mutex_unlock(&hvf_spi_lock);
+}
+
+uint32_t hvf_msi_spi(uint64_t address, uint32_t data)
+{
+    return hvf_enabled() && hvf_irqchip_in_kernel() ?
+           gicv2m_msi_intid(address, data) : 0;
+}
+
+/*
+ * hv_gic_set_spi reads no state of QEMU's, so no BQL is needed. The header
+ * names no thread for it, where it keeps the calls that take a vCPU to that
+ * vCPU's own; hvf_gicv3_set_irq already makes it both on the main loop's
+ * thread, which owns no vCPU, and on the vCPUs' threads, while other vCPUs
+ * run. By the header each call that sets the level makes an edge, so a pulse
+ * that falls between qemu_irq_pulse's two calls is not hidden. The second call
+ * is for an SPI the guest configured as level: the GIC ignores it for an edge.
+ */
+bool hvf_pulse_spi(uint32_t intid)
+{
+    bool sent;
+
+    g_mutex_lock(&hvf_spi_lock);
+    sent = hv_gic_set_spi(intid, true) == HV_SUCCESS;
+    if (sent) {
+        hv_gic_set_spi(intid, false);
+    }
+    g_mutex_unlock(&hvf_spi_lock);
+    return sent;
 }
 
 static void hvf_gicv3_icc_reset(CPUARMState *env, const ARMCPRegInfo *ri)

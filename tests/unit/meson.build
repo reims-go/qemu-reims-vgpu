@@ -25,12 +25,36 @@ tests = {
   # all code tested by test-x86-topo is inside topology.h
   'test-x86-topo': [],
   'test-cutils': [],
-  # all code tested by test-dsound-ring is inside audio/dsound-ring.h
+  # all code tested by test-dsound-ring is inside audio/dsound-ring.h and
+  # audio/trim.h
   'test-dsound-ring': [],
+  # all code tested by test-coreaudio-voice is inside audio/coreaudio-voice.h,
+  # audio/start-reserve.h and audio/trim.h
+  'test-coreaudio-voice': [],
+  # all code tested by test-start-reserve is inside audio/start-reserve.h
+  'test-start-reserve': [],
+  # all code tested by test-audio-trim is inside audio/trim.h and
+  # audio/start-reserve.h
+  'test-audio-trim': [],
+  # all code tested by test-virtio-snd-pace is inside
+  # hw/audio/virtio-snd-pace.h
+  'test-virtio-snd-pace': [],
+  # all code tested by test-slirp-hold is inside net/slirp-hold.h
+  'test-slirp-hold': [],
   # all code tested by test-reims-pointer is inside hw/display/reims-pointer.h
   'test-reims-pointer': [],
+  # all code tested by test-reims-keys is inside hw/display/reims-keys.h
+  'test-reims-keys': [],
+  # all code tested by test-reims-ram-prefault is inside
+  # hw/display/reims-ram-prefault.h
+  'test-reims-ram-prefault': [],
+  # all code tested by test-reims-pool-asks is inside
+  # hw/display/reims-pool-asks.h
+  'test-reims-pool-asks': [],
   # all code tested by test-whpx-mmio is inside target/i386/whpx/whpx-mmio.h
   'test-whpx-mmio': [],
+  # all code tested by test-whpx-dirty is inside system/whpx-dirty.h
+  'test-whpx-dirty': [],
   'test-div128': [],
   'test-shift128': [],
   'test-mul64': [],
@@ -68,6 +92,16 @@ if host_os == 'linux'
   tests += {'test-prealloc-collapse': []}
 endif
 
+# util/qemu-thread-posix.c asks for a stack size on macOS alone
+if host_os == 'darwin'
+  tests += {'test-thread-stack': []}
+endif
+
+# util/qemu-timer.c waits with poll() rather than GLib's g_poll() on macOS
+if host_os == 'darwin'
+  tests += {'test-poll-darwin': []}
+endif
+
 if have_system or have_tools
   tests += {
     'test-qmp-event': [testqapi],
@@ -93,6 +127,7 @@ if have_block
     'test-block-backend': [testblock],
     'test-block-accounting': [testblock],
     'test-block-iothread': [testblock],
+    'test-write-out': [testblock],
     'test-write-threshold': [testblock],
     'test-crypto-hash': [crypto],
     'test-crypto-hmac': [crypto],
@@ -129,6 +164,19 @@ if have_block
   if pam.found()
     tests += {'test-authz-pam': [authz]}
   endif
+  # block/file-win32.c builds on Windows alone
+  if host_os == 'windows'
+    tests += {'test-file-win32': [testblock]}
+    tests += {'test-oslib-win32': []}
+  endif
+  # block/file-posix.c's flush asks a Mac's drive for a barrier
+  if host_os == 'darwin'
+    tests += {'test-barrier-fsync': []}
+  endif
+  # it overrides the C library's calls, which only a dynamic libc lets it
+  if host_os == 'linux' and not get_option('prefer_static')
+    tests += {'test-file-quota': [testblock]}
+  endif
   if host_os != 'windows'
     tests += {
       'test-io-channel-websock': [io],
@@ -157,6 +205,9 @@ if have_system
     'test-bufferiszero': [],
     'test-smp-parse': [qom, meson.project_source_root() / 'hw/core/machine-smp.c'],
     'test-vmstate': [migration, io],
+    'test-hid-keyboard': [migration, io, pixman,
+                          meson.project_source_root() / 'hw/input/hid.c',
+                          meson.project_source_root() / 'ui/input-keymap.c'],
     'test-cpr': [migration, io, meson.project_source_root() / 'migration/cpr.c'],
     'test-yank': ['socket-helpers.c', qom, io, chardev],
     'test-ram-discard-manager': [
@@ -168,6 +219,33 @@ if have_system
   }
   if config_host_data.get('CONFIG_INOTIFY1')
     tests += {'test-util-filemonitor': []}
+  endif
+  if pulse.found()
+    tests += {'test-audio-volume': [pulse, libm]}
+  endif
+  if vnc.found() and pixman.found() and host_os != 'windows'
+    vnc_test_ss = vnc_ss.apply({}, strict: false)
+    tests += {'test-vnc-display': ['test-vnc-display-stubs.c',
+                                   vnc_test_ss.sources(),
+                                   vnc_test_ss.dependencies(),
+                                   qom, io, crypto, ui]}
+  endif
+  # The backends' voices, each against a server of its test's own, which stands
+  # in for the client library's calls: where the backends are linked in, and
+  # the client libraries are shared ones.
+  if host_os == 'linux' and not enable_modules and \
+     not get_option('prefer_static')
+    test_audio = [meson.project_source_root() / 'tests/audio/audio-stubs.c',
+                  dbus_display1, audio, gio, spice, sdl]
+    if pulse.found()
+      tests += {'test-paaudio': [test_audio, pulse]}
+    endif
+    if pipewire.found()
+      tests += {'test-pwaudio': [test_audio, pipewire]}
+    endif
+    if alsa.found()
+      tests += {'test-audio-silent': [test_audio]}
+    endif
   endif
 
   # Some tests: test-char, test-qdev-global-props, and test-qga,

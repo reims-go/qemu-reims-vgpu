@@ -38,6 +38,7 @@ block_ss.add(files(
   'snapshot-access.c',
   'throttle.c',
   'throttle-groups.c',
+  'write-out.c',
   'write-threshold.c',
 ), zstd, zlib)
 
@@ -89,7 +90,7 @@ if get_option('parallels').allowed()
 endif
 
 if host_os == 'windows'
-  block_ss.add(files('file-win32.c', 'win32-aio.c'))
+  block_ss.add(files('file-win32.c'))
 else
   block_ss.add(files('file-posix.c'), coref, iokit)
 endif

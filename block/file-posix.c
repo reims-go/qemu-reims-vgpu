@@ -28,6 +28,7 @@
 #include "qemu/error-report.h"
 #include "block/block-io.h"
 #include "block/block_int.h"
+#include "block/write-out.h"
 #include "qemu/module.h"
 #include "qemu/option.h"
 #include "qemu/units.h"
@@ -151,6 +152,7 @@
 
 typedef struct BDRVRawState {
     int fd;
+    int claim_fd; /* holds a block device from the host's own use, or -1 */
     bool use_lock;
     int type;
     int open_flags;
@@ -184,6 +186,7 @@ typedef struct BDRVRawState {
     bool force_alignment;
     bool drop_cache;
     bool check_cache_dropped;
+    bool no_cached_reads; /* the host refused preadv2() with RWF_NOWAIT */
     struct {
         uint64_t discard_nb_ok;
         uint64_t discard_nb_failed;
@@ -191,6 +194,7 @@ typedef struct BDRVRawState {
     } stats;
 
     PRManager *pr_mgr;
+    WriteOut write_out;
 } BDRVRawState;
 
 typedef struct BDRVRawReopenState {
@@ -211,7 +215,7 @@ static int fd_open(BlockDriverState *bs)
 }
 
 static int64_t raw_getlength(BlockDriverState *bs);
-static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs);
+static int coroutine_fn raw_co_flush_file(BlockDriverState *bs);
 
 typedef struct RawPosixAIOData {
     BlockDriverState *bs;
@@ -641,6 +645,33 @@ static QemuOptsList raw_runtime_opts = {
 
 static const char *const mutable_opts[] = { "x-check-cache-dropped", NULL };
 
+/*
+ * Takes the block device @filename from the host for as long as the descriptor
+ * returned is open: Linux lets nothing mount it or a partition of it, swap on
+ * it or build another device on it while a program has it open with O_EXCL,
+ * and refuses that open while the host uses it so. A lock on the file does
+ * neither, as the kernel asks none. Other opens go on. Returns -1 with @errp
+ * set where the host uses the device, and on other hosts, which have no such
+ * open, -1 alone.
+ */
+static int raw_claim_device(const char *filename, Error **errp)
+{
+#ifdef __linux__
+    int fd = open(filename, O_RDONLY | O_EXCL | O_CLOEXEC);
+
+    if (fd < 0 && errno == EBUSY) {
+        error_setg(errp, "The host is using '%s' or a partition of it: it is "
+                   "mounted, swap, part of another device, or another "
+                   "program's alone", filename);
+    } else if (fd < 0) {
+        error_setg_errno(errp, errno, "Could not claim '%s'", filename);
+    }
+    return fd;
+#else
+    return -1;
+#endif
+}
+
 static int raw_open_common(BlockDriverState *bs, QDict *options,
                            int bdrv_flags, int open_flags,
                            bool device, Error **errp)
@@ -740,6 +771,7 @@ static int raw_open_common(BlockDriverState *bs, QDict *options,
     raw_parse_flags(bdrv_flags, &s->open_flags, false);
 
     s->fd = -1;
+    s->claim_fd = -1;
     fd = qemu_open(filename, s->open_flags, errp);
     ret = fd < 0 ? -errno : 0;
 
@@ -829,6 +861,15 @@ static int raw_open_common(BlockDriverState *bs, QDict *options,
             ret = -EINVAL;
             goto fail;
         }
+        if (S_ISBLK(st.st_mode) && locking == ON_OFF_AUTO_ON &&
+            (bdrv_flags & BDRV_O_RDWR)) {
+            s->claim_fd = raw_claim_device(filename, &local_err);
+            if (local_err) {
+                error_propagate(errp, local_err);
+                ret = -EBUSY;
+                goto fail;
+            }
+        }
     }
 
 #ifdef __FreeBSD__
@@ -856,6 +897,7 @@ static int raw_open_common(BlockDriverState *bs, QDict *options,
         /* When extending regular files, we get zeros from the OS */
         bs->supported_truncate_flags = BDRV_REQ_ZERO_WRITE;
     }
+    write_out_init(&s->write_out, bs, raw_co_flush_file);
     ret = 0;
 fail:
     if (ret < 0 && s->fd != -1) {
@@ -2345,7 +2387,11 @@ static int handle_aiocb_discard(void *opaque)
         fpunchhole.fp_offset = aiocb->aio_offset;
         fpunchhole.fp_length = aiocb->aio_nbytes;
         if (fcntl(s->fd, F_PUNCHHOLE, &fpunchhole) == -1) {
-            ret = errno == ENODEV ? -ENOTSUP : -errno;
+            /*
+             * Each of these is a file system that has no holes, and no error
+             * of the guest's discard.
+             */
+            ret = errno == ENODEV || errno == ENOTTY ? -ENOTSUP : -errno;
         } else {
             ret = 0;
         }
@@ -2527,6 +2573,15 @@ out:
     return result;
 }
 
+/*
+ * A quota that is reached is a full disk to the guest: its write waits for the
+ * user to make room (werror=enospc), where another error would be the guest's.
+ */
+static int raw_quota_is_nospc(int ret)
+{
+    return ret == -EDQUOT ? -ENOSPC : ret;
+}
+
 static int coroutine_fn raw_thread_pool_submit(ThreadPoolFunc func, void *arg)
 {
     return thread_pool_submit_co(func, arg);
@@ -2574,6 +2629,47 @@ static inline bool raw_check_linux_aio(BDRVRawState *s)
     return true;
 }
 #endif
+
+/* A read that is copied where it is asked for, not by a worker thread */
+#define RAW_CACHED_READ_MAX (64 * KiB)
+
+/*
+ * Reads @bytes that the host has in its page cache, without a worker thread:
+ * the two hand-overs to one and back cost more than a small copy does. Returns
+ * false where a worker is to do the read: it is large, the host has not got all
+ * of it, it goes past the file's end or fails, or the host's kernel or file
+ * system can't tell without waiting. The worker then starts from the beginning,
+ * and answers for the end of the file and for errors.
+ */
+static bool raw_read_cached(BlockDriverState *bs, uint64_t offset,
+                            uint64_t bytes, QEMUIOVector *qiov)
+{
+#ifdef CONFIG_PREADV2_NOWAIT
+    BDRVRawState *s = bs->opaque;
+    ssize_t len;
+
+    /* With O_DIRECT it would wait for the disk all the same. */
+    if (bytes > RAW_CACHED_READ_MAX || (s->open_flags & O_DIRECT) ||
+        qatomic_read(&s->no_cached_reads)) {
+        return false;
+    }
+
+    len = preadv2(s->fd, qiov->iov, qiov->niov, offset, RWF_NOWAIT);
+    if (len < 0) {
+        len = -errno;
+    }
+    trace_file_read_cached(bs, offset, bytes, len);
+
+    /* An old kernel does not know the call or, with EINVAL, the flag. */
+    if (len == -EOPNOTSUPP || len == -ENOSYS || len == -EINVAL) {
+        qatomic_set(&s->no_cached_reads, true);
+    }
+
+    return len == bytes;
+#else
+    return false;
+#endif
+}
 
 static int coroutine_fn GRAPH_RDLOCK
 raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
@@ -2641,6 +2737,12 @@ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
 #endif
     }
 
+    assert(qiov->size == bytes);
+    if (type == QEMU_AIO_READ && raw_read_cached(bs, offset, bytes, qiov)) {
+        ret = 0;
+        goto out;
+    }
+
     acb = (RawPosixAIOData) {
         .bs             = bs,
         .aio_fildes     = s->fd,
@@ -2653,7 +2755,6 @@ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
         },
     };
 
-    assert(qiov->size == bytes);
     ret = raw_thread_pool_submit(handle_aiocb_rw, &acb);
     if (ret == 0 && (flags & BDRV_REQ_FUA)) {
         /* TODO Use pwritev2() instead if it's available */
@@ -2662,6 +2763,10 @@ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
     goto out; /* Avoid the compiler err of unused label */
 
 out:
+    ret = raw_quota_is_nospc(ret);
+    if (ret == 0 && (type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND))) {
+        write_out_wrote(&s->write_out, offset, bytes);
+    }
 #if defined(CONFIG_BLKZONED)
     if ((type & (QEMU_AIO_WRITE | QEMU_AIO_ZONE_APPEND)) &&
         bs->bl.zoned != BLK_Z_NONE) {
@@ -2706,7 +2811,7 @@ raw_co_pwritev(BlockDriverState *bs, int64_t offset, int64_t bytes,
     return raw_co_prw(bs, &offset, bytes, qiov, QEMU_AIO_WRITE, flags);
 }
 
-static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
+static int coroutine_fn raw_co_flush_file(BlockDriverState *bs)
 {
     BDRVRawState *s = bs->opaque;
     RawPosixAIOData acb;
@@ -2736,9 +2841,25 @@ static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
     return raw_thread_pool_submit(handle_aiocb_flush, &acb);
 }
 
+static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+
+    return write_out_flush(&s->write_out);
+}
+
+static void coroutine_fn raw_co_wait_write_out(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+
+    write_out_wait(&s->write_out);
+}
+
 static void raw_close(BlockDriverState *bs)
 {
     BDRVRawState *s = bs->opaque;
+
+    write_out_destroy(&s->write_out);
 
     if (s->fd >= 0) {
 #if defined(CONFIG_BLKZONED)
@@ -2746,6 +2867,10 @@ static void raw_close(BlockDriverState *bs)
 #endif
         qemu_close(s->fd);
         s->fd = -1;
+    }
+    if (s->claim_fd >= 0) {
+        close(s->claim_fd);
+        s->claim_fd = -1;
     }
 }
 
@@ -2772,7 +2897,8 @@ raw_regular_truncate(BlockDriverState *bs, int fd, int64_t offset,
         },
     };
 
-    return raw_thread_pool_submit(handle_aiocb_truncate, &acb);
+    return raw_quota_is_nospc(raw_thread_pool_submit(handle_aiocb_truncate,
+                                                     &acb));
 }
 
 static int coroutine_fn raw_co_truncate(BlockDriverState *bs, int64_t offset,
@@ -3759,7 +3885,7 @@ raw_do_pwrite_zeroes(BlockDriverState *bs, int64_t offset, int64_t bytes,
         handler = handle_aiocb_write_zeroes;
     }
 
-    return raw_thread_pool_submit(handler, &acb);
+    return raw_quota_is_nospc(raw_thread_pool_submit(handler, &acb));
 }
 
 static int coroutine_fn raw_co_pwrite_zeroes(
@@ -4022,6 +4148,7 @@ BlockDriver bdrv_file = {
     .bdrv_co_preadv         = raw_co_preadv,
     .bdrv_co_pwritev        = raw_co_pwritev,
     .bdrv_co_flush_to_disk  = raw_co_flush_to_disk,
+    .bdrv_co_wait_write_out = raw_co_wait_write_out,
     .bdrv_co_pdiscard       = raw_co_pdiscard,
     .bdrv_co_copy_range_from = raw_co_copy_range_from,
     .bdrv_co_copy_range_to  = raw_co_copy_range_to,
@@ -4500,6 +4627,7 @@ static BlockDriver bdrv_host_device = {
     .bdrv_co_preadv         = raw_co_preadv,
     .bdrv_co_pwritev        = raw_co_pwritev,
     .bdrv_co_flush_to_disk  = raw_co_flush_to_disk,
+    .bdrv_co_wait_write_out = raw_co_wait_write_out,
     .bdrv_co_pdiscard       = hdev_co_pdiscard,
     .bdrv_co_copy_range_from = raw_co_copy_range_from,
     .bdrv_co_copy_range_to  = raw_co_copy_range_to,
@@ -4638,6 +4766,7 @@ static BlockDriver bdrv_host_cdrom = {
     .bdrv_co_preadv         = raw_co_preadv,
     .bdrv_co_pwritev        = raw_co_pwritev,
     .bdrv_co_flush_to_disk  = raw_co_flush_to_disk,
+    .bdrv_co_wait_write_out = raw_co_wait_write_out,
     .bdrv_refresh_limits    = cdrom_refresh_limits,
 
     .bdrv_co_truncate                   = raw_co_truncate,
@@ -4763,6 +4892,7 @@ static BlockDriver bdrv_host_cdrom = {
     .bdrv_co_preadv         = raw_co_preadv,
     .bdrv_co_pwritev        = raw_co_pwritev,
     .bdrv_co_flush_to_disk  = raw_co_flush_to_disk,
+    .bdrv_co_wait_write_out = raw_co_wait_write_out,
     .bdrv_refresh_limits    = cdrom_refresh_limits,
 
     .bdrv_co_truncate                   = raw_co_truncate,

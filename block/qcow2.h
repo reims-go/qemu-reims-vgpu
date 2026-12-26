@@ -58,6 +58,15 @@
  * (128 GB for 512 byte clusters, 2 EB for 2 MB clusters) */
 #define QCOW_MAX_L1_SIZE (32 * MiB)
 
+/*
+ * The most guest bytes that one hold of s->lock discards or zeroes. The lock
+ * is held while the image file's host frees each piece of the range, and every
+ * other request of the image waits for it: the block layer cuts a larger
+ * request, and the waiting ones run between its parts. A guest may trim 2 GiB
+ * at once, which can take the host seconds.
+ */
+#define QCOW2_MAX_FREED_AT_ONCE (8 * MiB)
+
 /* Allow for an average of 1k per snapshot table entry, should be plenty of
  * space for snapshot names and IDs */
 #define QCOW_MAX_SNAPSHOTS_SIZE (1024 * QCOW_MAX_SNAPSHOTS)
@@ -394,6 +403,7 @@ typedef struct BDRVQcow2State {
 
     int overlap_check; /* bitmask of Qcow2MetadataOverlap values */
     bool signaled_corruption;
+    bool repairing_at_open; /* see check_note() */
 
     uint64_t incompatible_features;
     uint64_t compatible_features;
@@ -404,6 +414,25 @@ typedef struct BDRVQcow2State {
     QLIST_HEAD(, Qcow2UnknownHeaderExtension) unknown_header_ext;
     QTAILQ_HEAD (, Qcow2DiscardRegion) discards;
     bool cache_discards;
+
+    /*
+     * The clusters whose refcounts are still to drop
+     * (qcow2_drop_replaced_clusters()), by their offsets: the old ones of
+     * copied writes and of copied L2 tables, and those that
+     * qcow2_free_any_cluster() may not free at once. The L2 tables that no
+     * longer refer to the first nb_replaced_written were written by the time
+     * bs->file->bs->write_gen was replaced_written_gen, and the L1 table
+     * before them.
+     */
+    GArray *replaced;
+    guint nb_replaced_written;
+    unsigned int replaced_written_gen;
+    /* A write flushes the image so that these can drop, s->lock dropped */
+    bool flushing_replaced;
+
+    /* qcow2_co_flush_before_alloc() runs; the others that need it wait */
+    bool flushing_before_alloc;
+    CoQueue flush_before_alloc_queue;
 
     /* Backing file path and format as stored in the image (this is not the
      * effective path/format, which may be the result of a runtime option
@@ -870,6 +899,9 @@ qcow2_refcount_area(BlockDriverState *bs, uint64_t offset,
                     int new_refblock_index,
                     uint64_t new_refblock_offset);
 
+int coroutine_fn GRAPH_RDLOCK
+qcow2_co_flush_before_alloc(BlockDriverState *bs);
+bool qcow2_has_refcount_block(BlockDriverState *bs, uint64_t nb_clusters);
 int64_t GRAPH_RDLOCK
 qcow2_alloc_clusters(BlockDriverState *bs, uint64_t size);
 
@@ -894,6 +926,17 @@ qcow2_update_snapshot_refcount(BlockDriverState *bs, int64_t l1_table_offset,
                                int l1_size, int addend);
 
 int GRAPH_RDLOCK qcow2_flush_caches(BlockDriverState *bs);
+
+/* The most clusters whose refcounts wait to drop: 1 GiB of a guest's writes at
+ * the default cluster size, with no flush in between */
+#define QCOW2_MAX_REPLACED 16384
+
+void GRAPH_RDLOCK
+qcow2_free_replaced_cluster(BlockDriverState *bs, uint64_t l2_entry);
+void GRAPH_RDLOCK qcow2_limit_replaced_clusters(BlockDriverState *bs);
+void GRAPH_RDLOCK qcow2_drop_replaced_clusters(BlockDriverState *bs);
+int GRAPH_RDLOCK qcow2_drop_all_replaced_clusters(BlockDriverState *bs);
+
 int GRAPH_RDLOCK qcow2_write_caches(BlockDriverState *bs);
 int coroutine_fn qcow2_check_refcounts(BlockDriverState *bs, BdrvCheckResult *res,
                                        BdrvCheckMode fix);

@@ -79,8 +79,9 @@ Under TCG
 The machine also runs under TCG, on any host, with ``-accel tcg`` in place of
 ``-accel hvf``. Its CPU type defaults to ``max`` under both; under HVF,
 ``max`` is the host's CPU. Under TCG, the machine's generic timer counts at
-24 MHz, the timebase frequency macOS's device tree gives every CPU, and the
-frequency of Apple silicon's system counter, which HVF passes through. The
+24 MHz, the frequency of Apple silicon's system counter, which HVF passes
+through. Ambrosia before 0.1.4 gives every CPU a 24 MHz timebase whatever
+the timer's frequency; later versions give the timer's own. The
 ``max`` CPU has no SME by default under TCG: macOS 14 sizes each thread's
 SME state from the longest streaming vector, and with TCG's 2048-bit
 vectors it panics as it starts. ``-cpu max,sme=on`` turns SME back on.
@@ -138,6 +139,18 @@ private ISA setting, which needs an entitlement that only Apple-signed
 binaries can hold. QEMU does not use it. So the firmware replaces each of
 those loops with a ``nop``.
 
+All CPUs must hold the same keys. Ambrosia 0.1.4 and later has each CPU set
+the boot CPU's at the kernel's reset vector. A firmware that sets them on
+the boot CPU only needs ``-global arm-cpu.cpu-on-copies-pauth-keys=on``,
+which starts each CPU with the keys of the CPU that powers it on. Under KVM
+the machine always sets it, and has KVM pass the guest's ``CPU_ON`` calls to
+QEMU for it.
+
+Under TCG each signing and each check of a pointer is a call and a hash, and
+macOS makes both at almost every function call. ``-cpu max,pauth-null=on``
+makes them a move instead, and leaves the guest without that protection (see
+:doc:`cpu-features`).
+
 Clock
 -----
 
@@ -167,9 +180,7 @@ Input
 -----
 
 The machine gives the guest a USB keyboard and a USB pointing device,
-``usb-vmapple-tablet`` unless the machine's ``tablet`` property names another
-USB device: ``-M vmapple,tablet=usb-tablet`` gives it QEMU's usual USB
-tablet instead.
+``usb-vmapple-tablet``.
 
 ``usb-vmapple-tablet`` is the pointing device Virtualization.framework gives
 its macOS guests: an absolute pointer with three buttons, a wheel and a
@@ -182,6 +193,3 @@ none`` or the ``scroll`` events of ``input-send-event``, scroll the guest
 point by point, both ways, with the momentum the host gave the gesture. A
 wheel's notch scrolls a fixed 20 pixels there. Other guests see a HID mouse
 with an absolute pointer and two wheels.
-
-With ``usb-tablet``, macOS scrolls by whole wheel notches, which it
-accelerates, vertically only.

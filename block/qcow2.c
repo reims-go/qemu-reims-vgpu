@@ -1713,6 +1713,7 @@ qcow2_do_open(BlockDriverState *bs, QDict *options, int flags,
 
     QLIST_INIT(&s->cluster_allocs);
     QTAILQ_INIT(&s->discards);
+    s->replaced = g_array_new(false, false, sizeof(uint64_t));
 
     /* read qcow2 extensions */
     if (qcow2_read_extensions(bs, header.header_length, ext_end, NULL,
@@ -1962,8 +1963,10 @@ qcow2_do_open(BlockDriverState *bs, QDict *options, int flags,
         (s->incompatible_features & QCOW2_INCOMPAT_DIRTY)) {
         BdrvCheckResult result = {0};
 
+        s->repairing_at_open = true;
         ret = qcow2_co_check_locked(bs, &result,
                                     BDRV_FIX_ERRORS | BDRV_FIX_LEAKS);
+        s->repairing_at_open = false;
         if (ret < 0 || result.check_errors) {
             if (ret >= 0) {
                 ret = -EIO;
@@ -1971,6 +1974,8 @@ qcow2_do_open(BlockDriverState *bs, QDict *options, int flags,
             error_setg_errno(errp, -ret, "Could not repair dirty image");
             goto fail;
         }
+        info_report("qcow2: the image was not closed after its last use, so "
+                    "the uses of its clusters were counted again");
     }
 
 #ifdef DEBUG_ALLOC
@@ -1981,10 +1986,12 @@ qcow2_do_open(BlockDriverState *bs, QDict *options, int flags,
 #endif
 
     qemu_co_queue_init(&s->thread_task_queue);
+    qemu_co_queue_init(&s->flush_before_alloc_queue);
 
     return ret;
 
  fail:
+    g_clear_pointer(&s->replaced, g_array_unref);
     g_free(s->image_data_file);
     if (open_data_file && has_data_file(bs)) {
         bdrv_graph_co_rdunlock();
@@ -2078,6 +2085,9 @@ static void qcow2_refresh_limits(BlockDriverState *bs, Error **errp)
     }
     bs->bl.pwrite_zeroes_alignment = s->subcluster_size;
     bs->bl.pdiscard_alignment = s->cluster_size;
+    /* A limit below the alignment would leave no request to make. */
+    bs->bl.max_pwrite_zeroes = MAX(QCOW2_MAX_FREED_AT_ONCE, s->cluster_size);
+    bs->bl.max_pdiscard = MAX(QCOW2_MAX_FREED_AT_ONCE, s->cluster_size);
 }
 
 static int GRAPH_UNLOCKED
@@ -2103,6 +2113,11 @@ qcow2_reopen_prepare(BDRVReopenState *state,BlockReopenQueue *queue,
     /* We need to write out any unwritten data if we reopen read-only. */
     if ((state->flags & BDRV_O_RDWR) == 0) {
         ret = qcow2_reopen_bitmaps_ro(state->bs, errp);
+        if (ret < 0) {
+            goto fail;
+        }
+
+        ret = qcow2_drop_all_replaced_clusters(state->bs);
         if (ret < 0) {
             goto fail;
         }
@@ -2771,6 +2786,83 @@ static coroutine_fn GRAPH_RDLOCK int qcow2_co_pwritev_task_entry(AioTask *task)
                                  t->l2meta);
 }
 
+/*
+ * Flushes the image's file with s->lock dropped, for an allocation that is
+ * about to flush it with the lock held. An allocation that comes while such a
+ * flush runs waits for that one instead of adding its own: writes that reach a
+ * new part of the disk together would otherwise flush the file one after the
+ * other. What it leaves unflushed is little, and the flush under the lock
+ * takes it.
+ */
+int coroutine_fn qcow2_co_flush_before_alloc(BlockDriverState *bs)
+{
+    BDRVQcow2State *s = bs->opaque;
+    int ret;
+
+    if (s->flushing_before_alloc) {
+        qemu_co_queue_wait(&s->flush_before_alloc_queue, &s->lock);
+        return 0;
+    }
+
+    s->flushing_before_alloc = true;
+    qemu_co_mutex_unlock(&s->lock);
+    ret = bdrv_co_flush(bs->file->bs);
+    qemu_co_mutex_lock(&s->lock);
+    s->flushing_before_alloc = false;
+    qemu_co_queue_restart_all(&s->flush_before_alloc_queue);
+    return ret;
+}
+
+/*
+ * A write at @offset that has to make or copy its L2 table flushes the image's
+ * file as it does (l2_allocate()): all that the guest wrote and did not flush
+ * reaches the disk while every other request waits for s->lock. Flushes the
+ * file once before that, with s->lock dropped, so that little is left for the
+ * flushes under the lock.
+ */
+static int coroutine_fn GRAPH_RDLOCK
+qcow2_co_flush_before_new_l2(BlockDriverState *bs, uint64_t offset)
+{
+    BDRVQcow2State *s = bs->opaque;
+    int l1_index = offset_to_l1_index(s, offset);
+
+    if (l1_index < s->l1_size &&
+        (s->l1_table[l1_index] & QCOW_OFLAG_COPIED)) {
+        return 0;
+    }
+
+    return qcow2_co_flush_before_alloc(bs);
+}
+
+/*
+ * Flushes the image with s->lock dropped once half of the replaced clusters
+ * wait that may, and drops their refcounts. Only a write that finds the other
+ * half waiting too, as the guest writes faster than that flush, does so with
+ * s->lock held (qcow2_limit_replaced_clusters()). One write or discard at a
+ * time waits here; the others go on.
+ */
+static int coroutine_fn GRAPH_RDLOCK
+qcow2_co_flush_replaced(BlockDriverState *bs)
+{
+    BDRVQcow2State *s = bs->opaque;
+    int ret;
+
+    if (s->replaced->len < QCOW2_MAX_REPLACED / 2 || s->flushing_replaced) {
+        return 0;
+    }
+
+    s->flushing_replaced = true;
+    qemu_co_mutex_unlock(&s->lock);
+    ret = bdrv_co_flush(bs);
+    qemu_co_mutex_lock(&s->lock);
+    s->flushing_replaced = false;
+
+    if (ret >= 0) {
+        qcow2_drop_replaced_clusters(bs);
+    }
+    return ret;
+}
+
 static int coroutine_fn GRAPH_RDLOCK
 qcow2_co_pwritev_part(BlockDriverState *bs, int64_t offset, int64_t bytes,
                       QEMUIOVector *qiov, size_t qiov_offset,
@@ -2800,6 +2892,16 @@ qcow2_co_pwritev_part(BlockDriverState *bs, int64_t offset, int64_t bytes,
         }
 
         qemu_co_mutex_lock(&s->lock);
+
+        ret = qcow2_co_flush_replaced(bs);
+        if (ret < 0) {
+            goto out_locked;
+        }
+
+        ret = qcow2_co_flush_before_new_l2(bs, offset);
+        if (ret < 0) {
+            goto out_locked;
+        }
 
         ret = qcow2_alloc_host_offset(bs, offset, &cur_bytes,
                                       &host_offset, &l2meta);
@@ -2868,7 +2970,10 @@ static int GRAPH_RDLOCK qcow2_inactivate(BlockDriverState *bs)
                           bdrv_get_device_or_node_name(bs));
     }
 
-    ret = qcow2_cache_flush(bs, s->l2_table_cache);
+    ret = qcow2_drop_all_replaced_clusters(bs);
+    if (!ret) {
+        ret = qcow2_cache_flush(bs, s->l2_table_cache);
+    }
     if (ret) {
         result = ret;
         error_report("Failed to flush the L2 table cache: %s",
@@ -2908,6 +3013,7 @@ qcow2_do_close(BlockDriverState *bs, bool close_data_file)
     cache_clean_timer_del_and_wait(bs);
     qcow2_cache_destroy(s->l2_table_cache);
     qcow2_cache_destroy(s->refcount_block_cache);
+    g_clear_pointer(&s->replaced, g_array_unref);
 
     qcrypto_block_free(s->crypto);
     s->crypto = NULL;
@@ -4306,8 +4412,11 @@ qcow2_co_pdiscard(BlockDriverState *bs, int64_t offset, int64_t bytes)
     }
 
     qemu_co_mutex_lock(&s->lock);
-    ret = qcow2_cluster_discard(bs, offset, bytes, QCOW2_DISCARD_REQUEST,
-                                false);
+    ret = qcow2_co_flush_replaced(bs);
+    if (ret >= 0) {
+        ret = qcow2_cluster_discard(bs, offset, bytes, QCOW2_DISCARD_REQUEST,
+                                    false);
+    }
     qemu_co_mutex_unlock(&s->lock);
     return ret;
 }
@@ -5064,6 +5173,10 @@ static int GRAPH_RDLOCK make_completely_empty(BlockDriverState *bs)
         goto fail;
     }
 
+    /* Every refcount goes, those that wait to drop too */
+    g_array_set_size(s->replaced, 0);
+    s->nb_replaced_written = 0;
+
     /* Refcounts will be broken utterly */
     ret = qcow2_mark_dirty(bs);
     if (ret < 0) {
@@ -5272,6 +5385,7 @@ static coroutine_fn GRAPH_RDLOCK int qcow2_co_flush_to_os(BlockDriverState *bs)
         Qcow2DepState state;
 
         qemu_co_mutex_lock(&s->lock);
+        qcow2_drop_replaced_clusters(bs);
         state = qcow2_cache_dependency_state(bs, s->l2_table_cache);
         trace_qcow2_flush_to_os_round(qemu_coroutine_self(), round, state);
         if (state != QCOW2_DEP_FLUSH || round == QCOW2_FLUSH_UNLOCKED_ROUNDS) {
