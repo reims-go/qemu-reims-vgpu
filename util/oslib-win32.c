@@ -30,6 +30,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include "qapi/error.h"
+#include "qemu/atomic.h"
 #include "qemu/main-loop.h"
 #include "trace.h"
 #include "qemu/sockets.h"
@@ -269,12 +270,12 @@ int getpagesize(void)
 bool qemu_prealloc_mem(int fd, char *area, size_t sz, int max_threads,
                        ThreadContext *tc, bool async, Error **errp)
 {
-    int i;
     size_t pagesize = qemu_real_host_page_size();
+    size_t pages = sz / pagesize + (sz % pagesize != 0);
 
-    sz = (sz + pagesize - 1) & -pagesize;
-    for (i = 0; i < sz / pagesize; i++) {
-        memset(area + pagesize * i, 0, 1);
+    for (size_t i = 0; i < pages; i++) {
+        /* Fault the page in writable without overwriting concurrent writes. */
+        qatomic_or((volatile uint8_t *)(area + pagesize * i), 0);
     }
 
     return true;
