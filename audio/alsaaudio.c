@@ -34,6 +34,7 @@
 #pragma GCC diagnostic ignored "-Waddress"
 
 #include "audio_int.h"
+#include "start-reserve.h"
 
 #define TYPE_AUDIO_ALSA "audio-alsa"
 OBJECT_DECLARE_SIMPLE_TYPE(AudioALSA, AUDIO_ALSA)
@@ -53,16 +54,28 @@ struct pollhlp {
     AudioMixengBackend *s;
 };
 
+/*
+ * A stream whose card answers it an error it does not come back from, as one
+ * unplugged does: the voice drops its audio, or records silence, at its rate
+ * until it is enabled again.
+ */
+typedef struct ALSALost {
+    bool lost;
+    RateCtl rate;
+} ALSALost;
+
 typedef struct ALSAVoiceOut {
     HWVoiceOut hw;
     snd_pcm_t *handle;
     struct pollhlp pollhlp;
+    ALSALost lost;
 } ALSAVoiceOut;
 
 typedef struct ALSAVoiceIn {
     HWVoiceIn hw;
     snd_pcm_t *handle;
     struct pollhlp pollhlp;
+    ALSALost lost;
 } ALSAVoiceIn;
 
 struct alsa_params_req {
@@ -78,6 +91,9 @@ struct alsa_params_obt {
     int nchannels;
     snd_pcm_uframes_t samples;
 };
+
+/* Whether a device that didn't open, and said why, is being tried again */
+static bool alsa_retrying;
 
 static void G_GNUC_PRINTF(2, 3) alsa_logerr(int err, const char *fmt, ...)
 {
@@ -96,12 +112,28 @@ static void G_GNUC_PRINTF(3, 4) alsa_logerr2(int err, const char *typ,
 {
     va_list ap;
 
+    if (alsa_retrying) {
+        return;
+    }
+
     error_printf("alsa: Could not initialize %s:", typ);
     va_start(ap, fmt);
     error_vprintf(fmt, ap);
     va_end(ap);
     error_printf(" Reason: %s", snd_strerror(err));
     error_printf("\n");
+}
+
+static void alsa_lib_no_error(const char *file, int line, const char *function,
+                              int err, const char *fmt, va_list ap)
+{
+}
+
+/* The log of the voice's opening, ALSA's own library's with it, is left out. */
+static void alsa_set_retrying(bool retrying)
+{
+    alsa_retrying = retrying;
+    snd_lib_error_set_local(retrying ? alsa_lib_no_error : NULL);
 }
 
 static void alsa_fini_poll (struct pollhlp *hlp)
@@ -145,14 +177,22 @@ static int alsa_recover (snd_pcm_t *handle)
     return 0;
 }
 
-static int alsa_resume (snd_pcm_t *handle)
+/*
+ * Whether a stream that answered @err takes or gives samples again. It ran out
+ * (-EPIPE), or the host slept while it played (-ESTRPIPE): what it held is
+ * stale after a sleep, and most cards can not go on with it
+ * (snd_pcm_resume()), so either starts it afresh. Any other error, or one of
+ * the start's, loses the stream, which is said once.
+ */
+static bool alsa_restart(snd_pcm_t *handle, ALSALost *lost, int err)
 {
-    int err = snd_pcm_resume (handle);
-    if (err < 0) {
-        alsa_logerr(err, "Failed to resume handle %p", handle);
-        return -1;
+    if ((err == -EPIPE || err == -ESTRPIPE) && !alsa_recover(handle)) {
+        return true;
     }
-    return 0;
+    alsa_logerr(err, "The guest's sound goes nowhere: the card is lost");
+    lost->lost = true;
+    audio_rate_start(&lost->rate);
+    return false;
 }
 
 static void alsa_poll_handler (void *opaque)
@@ -193,11 +233,8 @@ static void alsa_poll_handler (void *opaque)
         break;
 
     case SND_PCM_STATE_XRUN:
-        alsa_recover (hlp->handle);
-        break;
-
     case SND_PCM_STATE_SUSPENDED:
-        alsa_resume (hlp->handle);
+        alsa_recover (hlp->handle);
         break;
 
     case SND_PCM_STATE_PREPARED:
@@ -446,6 +483,19 @@ static int alsa_open(bool in, struct alsa_params_req *req,
 
     err = snd_pcm_hw_params_set_format (handle, hw_params, req->fmt);
     if (err < 0) {
+        /*
+         * A sound card opened with no plugin before it seldom takes a guest's
+         * float samples: the most it takes of what the mixing engine makes.
+         */
+        static const AudioFormat fmts[] = { AUDIO_FORMAT_S32, AUDIO_FORMAT_S16 };
+        size_t i;
+
+        for (i = 0; err < 0 && i < ARRAY_SIZE(fmts); i++) {
+            err = snd_pcm_hw_params_set_format(
+                handle, hw_params, aud_to_alsafmt(fmts[i], HOST_BIG_ENDIAN));
+        }
+    }
+    if (err < 0) {
         alsa_logerr2(err, typ, "Failed to set format %d", req->fmt);
     }
 
@@ -563,18 +613,16 @@ static size_t alsa_buffer_get_free(HWVoiceOut *hw)
     snd_pcm_sframes_t avail;
     size_t alsa_free, generic_free, generic_in_use;
 
-    avail = snd_pcm_avail_update(alsa->handle);
-    if (avail < 0) {
-        if (avail == -EPIPE) {
-            if (!alsa_recover(alsa->handle)) {
-                avail = snd_pcm_avail_update(alsa->handle);
-            }
-        }
-        if (avail < 0) {
-            alsa_logerr(avail, "Could not obtain number of available frames");
-            avail = 0;
-        }
+    if (alsa->lost.lost) {
+        /* Room for what alsa_write drops at the stream's rate. */
+        return audio_generic_buffer_get_free(hw);
     }
+    avail = snd_pcm_avail_update(alsa->handle);
+    if (avail < 0 && alsa_restart(alsa->handle, &alsa->lost, avail)) {
+        avail = snd_pcm_avail_update(alsa->handle);
+    }
+    avail = MAX(avail, 0);
+    audio_pcm_hw_held_out(hw, avail < hw->samples ? hw->samples - avail : 0);
 
     alsa_free = avail * hw->info.bytes_per_frame;
     generic_free = audio_generic_buffer_get_free(hw);
@@ -592,16 +640,48 @@ static size_t alsa_buffer_get_free(HWVoiceOut *hw)
     return alsa_free;
 }
 
+/*
+ * Give the card the silence before the guest's samples (start-reserve.h),
+ * where it is ready to play and holds nothing: before a sound's first
+ * samples, and after it ran out. Its cycle is its period.
+ */
+static void alsa_write_reserve(HWVoiceOut *hw, snd_pcm_t *handle)
+{
+    snd_pcm_uframes_t buffer, period;
+    snd_pcm_sframes_t avail;
+    g_autofree void *silence = NULL;
+    size_t frames;
+
+    if (snd_pcm_state(handle) != SND_PCM_STATE_PREPARED ||
+        snd_pcm_get_params(handle, &buffer, &period) < 0) {
+        return;
+    }
+    avail = snd_pcm_avail_update(handle);
+    if (avail < 0 || (snd_pcm_uframes_t)avail < buffer) {
+        return;
+    }
+    frames = MIN(audio_start_reserve_frames(hw->info.freq, period,
+                                            hw->trim.gap_us), buffer / 2);
+    silence = g_malloc(frames * hw->info.bytes_per_frame);
+    audio_pcm_info_clear_buf(&hw->info, silence, frames);
+    snd_pcm_writei(handle, silence, frames);
+}
+
 static size_t alsa_write(HWVoiceOut *hw, void *buf, size_t len)
 {
     ALSAVoiceOut *alsa = (ALSAVoiceOut *) hw;
     size_t pos = 0;
     size_t len_frames = len / hw->info.bytes_per_frame;
 
+    if (alsa->lost.lost) {
+        return audio_rate_get_bytes(&alsa->lost.rate, &hw->info, len);
+    }
+
     while (len_frames) {
         char *src = advance(buf, pos);
         snd_pcm_sframes_t written;
 
+        alsa_write_reserve(hw, alsa->handle);
         written = snd_pcm_writei(alsa->handle, src, len_frames);
 
         if (written <= 0) {
@@ -611,30 +691,22 @@ static size_t alsa_write(HWVoiceOut *hw, void *buf, size_t len)
                 return pos;
 
             case -EPIPE:
-                if (alsa_recover(alsa->handle)) {
-                    alsa_logerr(written, "Failed to write %zu frames", len_frames);
-                    return pos;
-                }
-                trace_alsa_xrun_out();
-                continue;
-
             case -ESTRPIPE:
-                /*
-                 * stream is suspended and waiting for an application
-                 * recovery
-                 */
-                if (alsa_resume(alsa->handle)) {
-                    alsa_logerr(written, "Failed to write %zu frames", len_frames);
+                if (!alsa_restart(alsa->handle, &alsa->lost, written)) {
                     return pos;
                 }
-                trace_alsa_resume_out();
+                if (written == -EPIPE) {
+                    trace_alsa_xrun_out();
+                } else {
+                    trace_alsa_resume_out();
+                }
                 continue;
 
             case -EAGAIN:
                 return pos;
 
             default:
-                alsa_logerr(written, "Failed to write %zu frames from %p", len_frames, src);
+                alsa_restart(alsa->handle, &alsa->lost, written);
                 return pos;
             }
         }
@@ -663,14 +735,19 @@ static int alsa_init_out(HWVoiceOut *hw, struct audsettings *as)
     struct alsa_params_req req;
     struct alsa_params_obt obt;
     snd_pcm_t *handle;
+    snd_pcm_uframes_t buffer, period;
     struct audsettings obt_as;
     Audiodev *dev = hw->s->dev;
+    int err;
 
     req.fmt = aud_to_alsafmt (as->fmt, as->big_endian);
     req.freq = as->freq;
     req.nchannels = as->nchannels;
 
-    if (alsa_open(0, &req, &obt, &handle, dev)) {
+    alsa_set_retrying(hw->s->retrying);
+    err = alsa_open(0, &req, &obt, &handle, dev);
+    alsa_set_retrying(false);
+    if (err) {
         return -1;
     }
 
@@ -681,6 +758,14 @@ static int alsa_init_out(HWVoiceOut *hw, struct audsettings *as)
 
     audio_pcm_init_info (&hw->info, &obt_as);
     hw->samples = obt.samples;
+    /* The card's buffer stays as it is, and half of it is the reserve's most */
+    if (snd_pcm_get_params(handle, &buffer, &period) >= 0 &&
+        buffer / 2 > period) {
+        int64_t most = muldiv64(buffer / 2 - period, 1000000, obt.freq) -
+                       AUDIO_START_RESERVE_US;
+
+        hw->gap_most_us = MIN(MAX(most, 0), AUDIO_TRIM_GAP_MOST_US);
+    }
 
     alsa->pollhlp.s = hw->s;
     alsa->handle = handle;
@@ -725,6 +810,7 @@ static void alsa_enable_out(HWVoiceOut *hw, bool enable)
     AudiodevAlsaPerDirectionOptions *apdo = hw->s->dev->u.alsa.out;
 
     trace_alsa_enable_out(enable);
+    alsa->lost.lost = false;
 
     if (enable) {
         bool poll_mode = apdo->try_poll;
@@ -751,12 +837,16 @@ static int alsa_init_in(HWVoiceIn *hw, struct audsettings *as)
     snd_pcm_t *handle;
     struct audsettings obt_as;
     Audiodev *dev = hw->s->dev;
+    int err;
 
     req.fmt = aud_to_alsafmt (as->fmt, as->big_endian);
     req.freq = as->freq;
     req.nchannels = as->nchannels;
 
-    if (alsa_open(1, &req, &obt, &handle, dev)) {
+    alsa_set_retrying(hw->s->retrying);
+    err = alsa_open(1, &req, &obt, &handle, dev);
+    alsa_set_retrying(false);
+    if (err) {
         return -1;
     }
 
@@ -785,6 +875,13 @@ static size_t alsa_read(HWVoiceIn *hw, void *buf, size_t len)
     ALSAVoiceIn *alsa = (ALSAVoiceIn *) hw;
     size_t pos = 0;
 
+    if (alsa->lost.lost) {
+        len = audio_rate_get_bytes(&alsa->lost.rate, &hw->info, len);
+        audio_pcm_info_clear_buf(&hw->info, buf,
+                                 len / hw->info.bytes_per_frame);
+        return len;
+    }
+
     while (len) {
         void *dst = advance(buf, pos);
         snd_pcm_sframes_t nread;
@@ -799,8 +896,8 @@ static size_t alsa_read(HWVoiceIn *hw, void *buf, size_t len)
                 return pos;
 
             case -EPIPE:
-                if (alsa_recover(alsa->handle)) {
-                    alsa_logerr(nread, "Failed to read %zu frames", len);
+            case -ESTRPIPE:
+                if (!alsa_restart(alsa->handle, &alsa->lost, nread)) {
                     return pos;
                 }
                 trace_alsa_xrun_in();
@@ -810,7 +907,7 @@ static size_t alsa_read(HWVoiceIn *hw, void *buf, size_t len)
                 return pos;
 
             default:
-                alsa_logerr(nread, "Failed to read %zu frames to %p", len, dst);
+                alsa_restart(alsa->handle, &alsa->lost, nread);
                 return pos;
             }
         }
@@ -828,6 +925,7 @@ static void alsa_enable_in(HWVoiceIn *hw, bool enable)
     AudiodevAlsaPerDirectionOptions *apdo = hw->s->dev->u.alsa.in;
 
     trace_alsa_enable_in(enable);
+    alsa->lost.lost = false;
 
     if (enable) {
         bool poll_mode = apdo->try_poll;

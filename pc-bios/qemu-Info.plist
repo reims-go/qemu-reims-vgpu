@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>ai.aneesiqbal.reims-vgpu.qemu</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>A virtual machine's disk, or another file it uses, is there.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>A virtual machine's disk, or another file it uses, is there.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>A virtual machine's disk, or another file it uses, is there.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>A virtual machine uses this Mac's network, so it can also reach your local network.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>An app in a virtual machine records sound.</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>A virtual machine's disk, or another file it uses, is there.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>A virtual machine's disk, or another file it uses, is there.</string>
+</dict>
+</plist>

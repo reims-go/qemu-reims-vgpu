@@ -20,6 +20,7 @@
 #include "system/whpx.h"
 #include "system/cpus.h"
 #include "system/runstate.h"
+#include "system/accel-blocker.h"
 #include "qemu/main-loop.h"
 #include "qemu/memalign.h"
 #include "hw/core/boards.h"
@@ -33,7 +34,6 @@
 #include "qapi/qapi-types-common.h"
 #include "qapi/qapi-type-infos-common.h"
 #include "migration/blocker.h"
-#include "migration/misc.h"
 #include "host-cpu.h"
 #include "accel/accel-cpu-target.h"
 #include <winerror.h>
@@ -43,6 +43,7 @@
 #include "system/whpx-all.h"
 #include "system/whpx-common.h"
 #include "whpx-i386.h"
+#include "whpx-mmio.h"
 
 #include "emulate/x86_decode.h"
 #include "emulate/x86_emu.h"
@@ -78,7 +79,6 @@ static bool whpx_get_reg_optional(CPUState *cpu, WHV_REGISTER_NAME reg,
 
 static bool is_modern_os = true;
 static bool whpx_msr_exits_available = true;
-static bool whpx_forward_startup_ipis;
 
 static const WHV_REGISTER_NAME whpx_register_names[] = {
 
@@ -551,8 +551,8 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
     assert(cpu_is_stopped(cpu) || qemu_cpu_is_self(cpu));
 
     /* Assumes that cpu_synchronize_all_post_reset() runs cpu 0 first. */
-    if (level == WHPX_LEVEL_RESET_STATE && cpu->cpu_index == 0 &&
-        whp_dispatch.WHvResetPartition) {
+    if (whp_dispatch.WHvResetPartition &&
+        level == WHPX_LEVEL_RESET_STATE && cpu->cpu_index == 0) {
         hr = whp_dispatch.WHvResetPartition(whpx->partition);
         if (FAILED(hr)) {
             error_report("WHPX: Failed to reset partition, hr=%08lx", hr);
@@ -1215,73 +1215,17 @@ void whpx_get_registers(CPUState *cpu, WHPXStateLevel level)
     }
 }
 
-static void whpx_commit_changed_fast_regs(CPUState *cpu,
-                                          const uint64_t orig_regs[CPU_NB_REGS],
-                                          uint64_t orig_eip,
-                                          uint64_t orig_eflags)
-{
-    X86CPU *x86_cpu = X86_CPU(cpu);
-    CPUX86State *env = &x86_cpu->env;
-    WHV_REGISTER_NAME names[CPU_NB_REGS + 2];
-    WHV_REGISTER_VALUE values[CPU_NB_REGS + 2];
-    UINT32 count = 0;
-
-    lflags_to_rflags(env);
-
-    for (int i = 0; i < CPU_NB_REGS; i++) {
-        if ((uint64_t)env->regs[i] != orig_regs[i]) {
-            names[count] = WHvX64RegisterRax + i;
-            values[count].Reg64 = (uint64_t)env->regs[i];
-            count++;
-        }
-    }
-    if (env->eip != orig_eip) {
-        names[count] = WHvX64RegisterRip;
-        values[count].Reg64 = env->eip;
-        count++;
-    }
-    if (env->eflags != orig_eflags) {
-        names[count] = WHvX64RegisterRflags;
-        values[count].Reg64 = env->eflags;
-        count++;
-    }
-
-    if (count > 0) {
-        HRESULT hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
-            whpx_global.partition, cpu->cpu_index, names, count, values);
-        if (FAILED(hr)) {
-            error_report("WHPX: Failed to set fast runtime registers, hr=%08lx",
-                         hr);
-        }
-    }
-}
-
 static int emulate_instruction(CPUState *cpu, const uint8_t *insn_bytes, size_t insn_len)
 {
     X86CPU *x86_cpu = X86_CPU(cpu);
     CPUX86State *env = &x86_cpu->env;
-    AccelCPUState *vcpu = cpu->accel;
     struct x86_decode decode = { 0 };
     x86_insn_stream stream = { .bytes = insn_bytes, .len = insn_len };
-    uint64_t orig_regs[CPU_NB_REGS];
-    uint64_t orig_eip;
-    uint64_t orig_eflags;
 
     whpx_get_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
-    for (int i = 0; i < CPU_NB_REGS; i++) {
-        orig_regs[i] = env->regs[i];
-    }
-    orig_eip = env->eip;
-    orig_eflags = vcpu->exit_ctx.VpContext.Rflags;
-
-    vcpu->emu_cr_valid = false;
     decode_instruction_stream(env, &decode, &stream);
     exec_instruction(env, &decode);
-    vcpu->emu_cr_valid = false;
-
-    if (!cpu->vcpu_dirty) {
-        whpx_commit_changed_fast_regs(cpu, orig_regs, orig_eip, orig_eflags);
-    }
+    whpx_set_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
 
     return 0;
 }
@@ -1307,317 +1251,104 @@ static int emulate_msr_instruction(CPUState *cpu,
     return 0;
 }
 
-static bool whpx_fast_mmio_read_gpr(CPUState *cpu, int gpr_idx, uint64_t *out)
+/* Returns 1 if the original emulator must handle the exit. */
+static int whpx_try_mmio_write32(CPUState *cpu,
+                                const WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
 {
-    WHV_REGISTER_NAME name = WHvX64RegisterRax + gpr_idx;
-    WHV_REGISTER_VALUE val = {};
-    HRESULT hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
-        whpx_global.partition, cpu->cpu_index, &name, 1, &val);
+    const WHV_MEMORY_ACCESS_CONTEXT *mem = &exit_ctx->MemoryAccess;
+    const WHV_X64_VP_EXIT_CONTEXT *vp = &exit_ctx->VpContext;
+    WhpxMovStore32 store;
 
+    /* Require an unmapped GPA and a corresponding valid linear address. */
+    if (mem->AccessInfo.AccessType != WHvMemoryAccessWrite ||
+        !mem->AccessInfo.GpaUnmapped || !mem->AccessInfo.GvaValid ||
+        !vp->ExecutionState.EferLma || !vp->Cs.Long ||
+        vp->ExecutionState.DebugActive || vp->ExecutionState.InterruptShadow ||
+        vp->ExecutionState.InterruptionPending ||
+        (vp->Rflags & (TF_MASK | RF_MASK)) || cpu_single_stepping(cpu) ||
+        cpu->vcpu_dirty ||
+        !whpx_decode_mov_store32(mem->InstructionBytes,
+                                 mem->InstructionByteCount,
+                                 vp->InstructionLength, &store)) {
+        return 1;
+    }
+
+    WHV_REGISTER_NAME names[3];
+    WHV_REGISTER_VALUE values[3];
+    unsigned int reg_count = 0;
+
+    if (!store.immediate) {
+        names[reg_count++] = whpx_register_names_for_vmexit[store.reg];
+    }
+    unsigned int base_slot = reg_count;
+    if (store.has_base) {
+        names[reg_count++] = whpx_register_names_for_vmexit[store.base_reg];
+    }
+    unsigned int index_slot = reg_count;
+    if (store.has_index) {
+        names[reg_count++] = whpx_register_names_for_vmexit[store.index_reg];
+    }
+    if (reg_count && FAILED(whp_dispatch.WHvGetVirtualProcessorRegisters(
+        whpx_global.partition, cpu->cpu_index, names, reg_count, values))) {
+        return 1;
+    }
+
+    uint64_t ea = whpx_mov_store32_ea(
+        &store, vp->Rip, store.has_base ? values[base_slot].Reg64 : 0,
+        store.has_index ? values[index_slot].Reg64 : 0);
+    if (!whpx_mmio_write32_address_valid(mem->Gpa, mem->Gva, ea)) {
+        return 1;
+    }
+
+    uint32_t value = store.immediate ? store.value : (uint32_t)values[0].Reg64;
+    /* Once dispatched, the write must never be replayed by the emulator. */
+    const uint32_t data = cpu_to_le32(value);
+    MemTxResult result = address_space_write(&address_space_memory, mem->Gpa,
+                                             MEMTXATTRS_UNSPECIFIED, &data,
+                                             sizeof(data));
+
+    if (result != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "WHPX: MMIO write at GPA 0x%" PRIx64
+                      " returned 0x%" PRIx32 "\n",
+                      (uint64_t)mem->Gpa, result);
+        if (result == MEMTX_ACCESS_ERROR) {
+            /* Like exec_mov(), leave RIP at the denied write. */
+            return 0;
+        }
+    }
+
+    /* As in the emulator, writes to unassigned addresses complete. */
+    WHV_REGISTER_VALUE rip = { .Reg64 = vp->Rip + store.len };
+    if (cpu->vcpu_dirty) {
+        X86_CPU(cpu)->env.eip = rip.Reg64;
+        return 0;
+    }
+
+    const WHV_REGISTER_NAME name = WHvX64RegisterRip;
+    HRESULT hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+        whpx_global.partition, cpu->cpu_index, &name, 1, &rip);
     if (FAILED(hr)) {
-        return false;
+        error_report("WHPX: Failed to advance RIP after MMIO write, hr=%08lx",
+                     hr);
+        return -1;
     }
-    *out = val.Reg64;
-    return true;
-}
-
-static bool whpx_try_fast_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
-{
-    WHV_MEMORY_ACCESS_CONTEXT *ctx = &exit_ctx->MemoryAccess;
-    const uint8_t *bytes = ctx->InstructionBytes;
-    uint8_t avail = MIN(ctx->InstructionByteCount, (uint8_t)15);
-    uint8_t vp_len = exit_ctx->VpContext.InstructionLength;
-    uint8_t insn_len;
-    bool op_size_override = false;
-    bool has_rex = false;
-    bool rex_w = false;
-    bool rex_r = false;
-    bool is_write = false;
-    bool is_imm = false;
-    bool zero_ext = false;
-    bool is_high8 = false;
-    uint8_t mem_size = 0;
-    uint8_t dst_size = 0;
-    uint8_t imm_size = 0;
-    uint8_t opcode, modrm, mod, reg_field, rm;
-    uint8_t gpr_idx = 0;
-    uint8_t disp_size = 0;
-    uint64_t val = 0;
-    uint8_t pos = 0;
-
-    if (cpu->vcpu_dirty ||
-        !ctx->AccessInfo.GpaUnmapped ||
-        exit_ctx->VpContext.ExecutionState.DebugActive ||
-        exit_ctx->VpContext.ExecutionState.InterruptShadow ||
-        exit_ctx->VpContext.ExecutionState.InterruptionPending ||
-        (exit_ctx->VpContext.Rflags & (TF_MASK | RF_MASK)) ||
-        cpu_single_stepping(cpu) ||
-        !exit_ctx->VpContext.ExecutionState.EferLma ||
-        !exit_ctx->VpContext.Cs.Long) {
-        return false;
-    }
-
-    if (ctx->AccessInfo.AccessType != WHvMemoryAccessRead &&
-        ctx->AccessInfo.AccessType != WHvMemoryAccessWrite) {
-        return false;
-    }
-
-    if (avail == 0 || (vp_len != 0 && (vp_len > avail || vp_len > 15))) {
-        return false;
-    }
-
-    while (pos < avail) {
-        uint8_t p = bytes[pos];
-        if (p == 0x66) {
-            op_size_override = true;
-            pos++;
-        } else if (p == 0x26 || p == 0x2E ||
-                   p == 0x36 || p == 0x3E || p == 0x64 || p == 0x65) {
-            pos++;
-        } else if (p == 0x67 || p == 0xF0 || p == 0xF2 || p == 0xF3) {
-            return false;
-        } else {
-            break;
-        }
-    }
-
-    if (pos < avail && (bytes[pos] & 0xF0) == 0x40) {
-        uint8_t rex = bytes[pos++];
-        has_rex = true;
-        rex_w = !!(rex & 0x08);
-        rex_r = !!(rex & 0x04);
-    }
-
-    if (pos >= avail) {
-        return false;
-    }
-
-    opcode = bytes[pos++];
-    switch (opcode) {
-    case 0x88: /* MOV r/m8, r8 */
-        is_write = true;
-        mem_size = 1;
-        break;
-    case 0x89: /* MOV r/m16/32/64, r16/32/64 */
-        is_write = true;
-        mem_size = rex_w ? 8 : (op_size_override ? 2 : 4);
-        break;
-    case 0xC6: /* MOV r/m8, imm8 */
-        is_write = true;
-        is_imm = true;
-        mem_size = 1;
-        imm_size = 1;
-        break;
-    case 0xC7: /* MOV r/m16/32/64, imm16/32 */
-        is_write = true;
-        is_imm = true;
-        mem_size = rex_w ? 8 : (op_size_override ? 2 : 4);
-        imm_size = (op_size_override && !rex_w) ? 2 : 4;
-        break;
-    case 0x8A: /* MOV r8, r/m8 */
-        is_write = false;
-        mem_size = 1;
-        dst_size = 1;
-        break;
-    case 0x8B: /* MOV r16/32/64, r/m16/32/64 */
-        is_write = false;
-        mem_size = rex_w ? 8 : (op_size_override ? 2 : 4);
-        dst_size = mem_size;
-        zero_ext = (mem_size == 4);
-        break;
-    case 0x0F:
-        if (pos >= avail) {
-            return false;
-        }
-        opcode = bytes[pos++];
-        if (opcode == 0xB6) { /* MOVZX r16/32/64, r/m8 */
-            is_write = false;
-            mem_size = 1;
-            dst_size = rex_w ? 8 : (op_size_override ? 2 : 4);
-            zero_ext = true;
-        } else if (opcode == 0xB7) { /* MOVZX r32/64, r/m16 */
-            is_write = false;
-            mem_size = 2;
-            dst_size = rex_w ? 8 : (op_size_override ? 2 : 4);
-            zero_ext = true;
-        } else {
-            return false;
-        }
-        break;
-    default:
-        return false;
-    }
-
-    if ((is_write ? WHvMemoryAccessWrite : WHvMemoryAccessRead) !=
-        ctx->AccessInfo.AccessType) {
-        return false;
-    }
-
-    if (pos >= avail) {
-        return false;
-    }
-    modrm = bytes[pos++];
-    mod = (modrm >> 6) & 3;
-    reg_field = (modrm >> 3) & 7;
-    rm = modrm & 7;
-
-    if (mod == 3) {
-        return false;
-    }
-    if (is_imm && reg_field != 0) {
-        return false;
-    }
-
-    if (rm == 4) {
-        uint8_t sib;
-        if (pos >= avail) {
-            return false;
-        }
-        sib = bytes[pos++];
-        if (mod == 0 && (sib & 7) == 5) {
-            disp_size = 4;
-        }
-    } else if (mod == 0 && rm == 5) {
-        disp_size = 4;
-    }
-
-    if (mod == 1) {
-        disp_size = 1;
-    } else if (mod == 2) {
-        disp_size = 4;
-    }
-
-    if (pos + disp_size + imm_size > avail) {
-        return false;
-    }
-    insn_len = pos + disp_size + imm_size;
-    if (vp_len != 0 && vp_len != insn_len) {
-        return false;
-    }
-    pos += disp_size;
-
-    /* Reject cross-page accesses safely back to the full emulator. */
-    if (((ctx->Gpa & 0xfff) + mem_size) > 0x1000) {
-        return false;
-    }
-
-    if (!is_imm) {
-        if (mem_size == 1 && !zero_ext && !has_rex &&
-            reg_field >= 4 && reg_field <= 7) {
-            is_high8 = true;
-            gpr_idx = reg_field - 4;
-        } else {
-            gpr_idx = reg_field | (rex_r ? 8 : 0);
-        }
-    }
-
-    if (is_write) {
-        if (is_imm) {
-            if (imm_size == 1) {
-                val = bytes[pos];
-            } else if (imm_size == 2) {
-                val = lduw_le_p(bytes + pos);
-            } else {
-                val = (uint64_t)(int64_t)(int32_t)ldl_le_p(bytes + pos);
-            }
-        } else {
-            if (!whpx_fast_mmio_read_gpr(cpu, gpr_idx, &val)) {
-                return false;
-            }
-            if (is_high8) {
-                val = (val >> 8) & 0xff;
-            }
-        }
-
-        MemTxResult res = address_space_write(&address_space_memory, ctx->Gpa,
-                                              MEMTXATTRS_UNSPECIFIED, &val,
-                                              mem_size);
-        if (res != MEMTX_OK) {
-            qemu_log_mask(LOG_GUEST_ERROR,
-                          "WHPX: MMIO write at GPA 0x%" PRIx64
-                          " returned 0x%" PRIx32 "\n",
-                          (uint64_t)ctx->Gpa, res);
-            if (res == MEMTX_ACCESS_ERROR) {
-                /* Leave RIP at the denied write, matching exec_mov(). */
-                cpu->accel->stats.mmio_fast_write++;
-                return true;
-            }
-        }
-
-        if (!cpu->vcpu_dirty) {
-            WHV_REGISTER_VALUE rip_reg = {
-                .Reg64 = exit_ctx->VpContext.Rip + insn_len,
-            };
-            whpx_set_reg(cpu, WHvX64RegisterRip, rip_reg);
-        } else {
-            X86_CPU(cpu)->env.eip = exit_ctx->VpContext.Rip + insn_len;
-        }
-        cpu->accel->stats.mmio_fast_write++;
-        return true;
-    } else {
-        MemTxResult res = address_space_read(&address_space_memory, ctx->Gpa,
-                                             MEMTXATTRS_UNSPECIFIED, &val,
-                                             mem_size);
-        uint64_t new_gpr;
-        uint64_t mask = (mem_size == 8) ? UINT64_MAX : ((1ULL << (mem_size * 8)) - 1);
-        uint64_t loaded = (res == MEMTX_DECODE_ERROR) ? mask : (val & mask);
-
-        if (dst_size >= 4) {
-            new_gpr = (dst_size == 4) ? (uint32_t)loaded : loaded;
-        } else {
-            uint64_t cur_gpr = 0;
-            if (cpu->vcpu_dirty) {
-                cur_gpr = X86_CPU(cpu)->env.regs[gpr_idx];
-            } else if (!whpx_fast_mmio_read_gpr(cpu, gpr_idx, &cur_gpr)) {
-                return false;
-            }
-            if (dst_size == 1) {
-                if (is_high8) {
-                    new_gpr = (cur_gpr & ~0xff00ULL) | ((loaded & 0xff) << 8);
-                } else {
-                    new_gpr = (cur_gpr & ~0xffULL) | (loaded & 0xff);
-                }
-            } else { /* dst_size == 2 */
-                new_gpr = (cur_gpr & ~0xffffULL) | (loaded & 0xffff);
-            }
-        }
-
-        if (!cpu->vcpu_dirty) {
-            WHV_REGISTER_NAME names[2] = {
-                WHvX64RegisterRip,
-                WHvX64RegisterRax + gpr_idx,
-            };
-            WHV_REGISTER_VALUE values[2] = {
-                { .Reg64 = exit_ctx->VpContext.Rip + insn_len },
-                { .Reg64 = new_gpr },
-            };
-            HRESULT hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
-                whpx_global.partition, cpu->cpu_index, names, 2, values);
-            if (FAILED(hr)) {
-                error_report("WHPX: Failed to commit fast MMIO read, hr=%08lx",
-                             hr);
-            }
-        } else {
-            X86CPU *x86_cpu = X86_CPU(cpu);
-            x86_cpu->env.eip = exit_ctx->VpContext.Rip + insn_len;
-            x86_cpu->env.regs[gpr_idx] = new_gpr;
-        }
-        cpu->accel->stats.mmio_fast_read++;
-        return true;
-    }
+    return 0;
 }
 
 static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx,
-                            bool allow_fast_path)
+                           bool allow_fast_path)
 {
     WHV_MEMORY_ACCESS_CONTEXT *ctx = &exit_ctx->MemoryAccess;
     int ret;
 
-    if (allow_fast_path && whpx_try_fast_mmio(cpu, exit_ctx)) {
-        return 0;
+    if (allow_fast_path) {
+        ret = whpx_try_mmio_write32(cpu, exit_ctx);
+        if (ret <= 0) {
+            return ret;
+        }
     }
 
-    cpu->accel->stats.mmio_slow++;
     ret = emulate_instruction(cpu, ctx->InstructionBytes, ctx->InstructionByteCount);
     if (ret < 0) {
         error_report("failed to emulate mmio");
@@ -1817,18 +1548,6 @@ static void whpx_read_segment_descriptor(CPUState *cpu, WHV_X64_SEGMENT_REGISTER
         *reg = vcpu->exit_ctx.VpContext.Cs;
         return;
     }
-    if (vcpu->exit_ctx.VpContext.ExecutionState.EferLma &&
-        vcpu->exit_ctx.VpContext.Cs.Long &&
-        (seg == R_ES || seg == R_SS || seg == R_DS)) {
-        memset(reg, 0, sizeof(*reg));
-        reg->Base = 0;
-        reg->Limit = 0xffffffff;
-        reg->Granularity = 1;
-        reg->Present = 1;
-        reg->NonSystemSegment = 1;
-        reg->SegmentType = 3;
-        return;
-    }
     if (vcpu->exit_ctx.ExitReason == WHvRunVpExitReasonX64IoPortAccess) {
         if (seg == R_DS) {
             *reg = vcpu->exit_ctx.IoPortAccess.Ds;
@@ -1874,37 +1593,8 @@ static bool is_user_mode(CPUState *cpu)
 
 static target_ulong read_cr(CPUState *cpu, int cr)
 {
-    AccelCPUState *vcpu = cpu->accel;
     WHV_REGISTER_NAME whv_cr;
     WHV_REGISTER_VALUE val;
-
-    if (cr == 0 || cr == 3 || cr == 4) {
-        if (!vcpu->emu_cr_valid) {
-            static const WHV_REGISTER_NAME cr_names[3] = {
-                WHvX64RegisterCr0,
-                WHvX64RegisterCr3,
-                WHvX64RegisterCr4,
-            };
-            WHV_REGISTER_VALUE cr_vals[3] = {};
-            HRESULT hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
-                whpx_global.partition, cpu->cpu_index, cr_names, 3, cr_vals);
-            if (SUCCEEDED(hr)) {
-                vcpu->emu_cr0 = cr_vals[0].Reg64;
-                vcpu->emu_cr3 = cr_vals[1].Reg64;
-                vcpu->emu_cr4 = cr_vals[2].Reg64;
-                vcpu->emu_cr_valid = true;
-            }
-        }
-        if (vcpu->emu_cr_valid) {
-            if (cr == 0) {
-                return vcpu->emu_cr0;
-            } else if (cr == 3) {
-                return vcpu->emu_cr3;
-            } else {
-                return vcpu->emu_cr4;
-            }
-        }
-    }
 
     switch (cr) {
     case 0:
@@ -2072,8 +1762,8 @@ uint32_t whpx_get_supported_cpuid(uint32_t func, uint32_t idx, int reg)
     bool temp_cpu = true;
     HRESULT hr;
 
-    /* Older builds without WHvGetVirtualProcessorCpuidOutput use legacy path */
-    if (!whp_dispatch.WHvGetVirtualProcessorCpuidOutput) {
+    /* Legacy OSes don't have WHvGetVirtualProcessorCpuidOutput */
+    if (whpx_is_legacy_os()) {
         return whpx_get_supported_cpuid_legacy(func, idx, reg);
     }
 
@@ -2252,7 +1942,6 @@ HRESULT whpx_set_exception_exit_bitmap(UINT64 exceptions)
     memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
     prop.ExtendedVmExits.X64MsrExit = 1;
     prop.ExtendedVmExits.X64CpuidExit = 1;
-    prop.ExtendedVmExits.X64ApicInitSipiExitTrap = whpx_forward_startup_ipis;
 
     if (exceptions != 0 || whpx_get_default_exceptions() != 0) {
         prop.ExtendedVmExits.ExceptionExit = 1;
@@ -2964,51 +2653,39 @@ static void whpx_inject_exceptions(CPUState* cpu)
     }
 }
 
-/* On Win10, a guest INIT/SIPI may leave a previously halted AP parked.
- * Route just these boot-time interrupts through the WHP injection API. */
-static HRESULT whpx_forward_startup_ipi(CPUState *cpu, uint64_t icr)
+/*
+ * Says why a vCPU left the guest for good. The number alone stands first, as
+ * the log's readers look for it.
+ */
+static void whpx_report_unexpected_exit(CPUState *cpu,
+                                        const WHV_RUN_VP_EXIT_CONTEXT *exit)
 {
-    unsigned int shorthand = (icr >> APIC_ICR_DEST_SHORT_SHIFT) & 3;
-    WHV_INTERRUPT_CONTROL ipi = {
-        .Type = (icr & APIC_ICR_DELIV_MOD) >> APIC_ICR_DELIV_MOD_SHIFT,
-        .DestinationMode = !!(icr & APIC_ICR_DEST_MOD),
-        .TriggerMode = !!(icr & APIC_ICR_TRIGGER_MOD),
-        .Vector = icr & 0xff,
-    };
-    HRESULT hr;
+    const char *why;
 
-    /* INIT level deassert synchronizes arbitration IDs, without a reset. */
-    if (ipi.Type == WHvX64InterruptTypeInit && ipi.TriggerMode &&
-        !(icr & APIC_ICR_LEVEL)) {
-        return S_OK;
+    switch (exit->ExitReason) {
+    case WHvRunVpExitReasonNone:
+        why = "no reason given";
+        break;
+    case WHvRunVpExitReasonUnrecoverableException:
+        why = "unrecoverable exception: a fault the guest had no working "
+              "handler for, as a triple fault";
+        break;
+    case WHvRunVpExitReasonInvalidVpRegisterValue:
+        why = "invalid register value";
+        break;
+    case WHvRunVpExitReasonUnsupportedFeature:
+        error_report("WHPX: Unexpected VP exit code %d (unsupported feature: "
+                     "code %d, parameter 0x%" PRIx64 "), vCPU %d",
+                     exit->ExitReason, (int)exit->UnsupportedFeature.FeatureCode,
+                     (uint64_t)exit->UnsupportedFeature.FeatureParameter,
+                     cpu->cpu_index);
+        return;
+    default:
+        why = "a reason QEMU does not know";
+        break;
     }
-    if (!shorthand) {
-        WHV_REGISTER_VALUE base = {};
-        WHV_REGISTER_NAME name = WHvX64RegisterApicBase;
-        hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
-            whpx_global.partition, cpu->cpu_index, &name, 1, &base);
-        if (FAILED(hr)) {
-            return hr;
-        }
-        ipi.Destination = (base.Reg64 & MSR_IA32_APICBASE_EXTD)
-                          ? (icr >> 32) : (icr >> 56);
-        return whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
-                                                &ipi, sizeof(ipi));
-    }
-    ipi.DestinationMode = WHvX64InterruptDestinationModePhysical;
-    for (uint32_t i = 0; i <= max_vcpu_index; i++) {
-        if ((shorthand == 1 && i != cpu->cpu_index) ||
-            (shorthand == 3 && i == cpu->cpu_index)) {
-            continue;
-        }
-        ipi.Destination = i;
-        hr = whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
-                                              &ipi, sizeof(ipi));
-        if (FAILED(hr)) {
-            return hr;
-        }
-    }
-    return S_OK;
+    error_report("WHPX: Unexpected VP exit code %d (%s), vCPU %d",
+                 exit->ExitReason, why, cpu->cpu_index);
 }
 
 int whpx_vcpu_run(CPUState *cpu)
@@ -3111,9 +2788,12 @@ int whpx_vcpu_run(CPUState *cpu)
 
         whpx_inject_exceptions(cpu);
 
+        /* Not while whpx_set_tracking maps a range again. */
+        accel_cpu_ioctl_begin(cpu);
         hr = whp_dispatch.WHvRunVirtualProcessor(
             whpx->partition, cpu->cpu_index,
             &vcpu->exit_ctx, sizeof(vcpu->exit_ctx));
+        accel_cpu_ioctl_end(cpu);
 
         if (FAILED(hr)) {
             error_report("WHPX: Failed to exec a virtual processor,"
@@ -3137,7 +2817,6 @@ int whpx_vcpu_run(CPUState *cpu)
             break;
 
         case WHvRunVpExitReasonX64IoPortAccess:
-            vcpu->stats.pio++;
             ret = whpx_handle_portio(cpu, &vcpu->exit_ctx);
             break;
 
@@ -3148,17 +2827,8 @@ int whpx_vcpu_run(CPUState *cpu)
             ret = 0;
             break;
 
-        case WHvRunVpExitReasonX64ApicInitSipiTrap:
-            hr = whpx_forward_startup_ipi(cpu, vcpu->exit_ctx.ApicInitSipi.ApicIcr);
-            ret = 0;
-            if (FAILED(hr)) {
-                error_report("WHPX: failed to forward startup IPI, hr=%08lx", hr);
-                ret = -1;
-            }
-            break;
         case WHvRunVpExitReasonX64ApicEoi:
             assert(whpx_irqchip_in_kernel());
-            vcpu->stats.apic_eoi++;
             ioapic_eoi_broadcast(vcpu->exit_ctx.ApicEoi.InterruptVector);
             break;
 
@@ -3166,12 +2836,10 @@ int whpx_vcpu_run(CPUState *cpu)
             /*
              * Used for kernel-irqchip=off
              */
-            vcpu->stats.halt++;
             ret = whpx_handle_halt(cpu);
             break;
 
         case WHvRunVpExitReasonCanceled:
-            vcpu->stats.canceled++;
             if (exclusive_step_mode != WHPX_STEP_NONE) {
                 /*
                  * We are trying to step over a single instruction, and
@@ -3192,8 +2860,6 @@ int whpx_vcpu_run(CPUState *cpu)
             bool is_known_msr = 0;
             bool raises_gpf = false;
             uint64_t val;
-
-            vcpu->stats.msr++;
 
             if (vcpu->exit_ctx.MsrAccess.AccessInfo.IsWrite) {
                 val = ((uint32_t)vcpu->exit_ctx.MsrAccess.Rax) |
@@ -3342,8 +3008,6 @@ int whpx_vcpu_run(CPUState *cpu)
             X86CPU *x86_cpu = X86_CPU(cpu);
             CPUX86State *env = &x86_cpu->env;
 
-            vcpu->stats.cpuid++;
-
             reg_names[0] = WHvX64RegisterRip;
             reg_names[1] = WHvX64RegisterRax;
             reg_names[2] = WHvX64RegisterRcx;
@@ -3430,19 +3094,6 @@ int whpx_vcpu_run(CPUState *cpu)
             /* Dynamic depending on XCR0 and XSS, so query DefaultResult */
             if (vcpu->exit_ctx.CpuidAccess.Rax == 0x07
                 && vcpu->exit_ctx.CpuidAccess.Rcx == 0) {
-                if (vcpu->exit_ctx.CpuidAccess.DefaultResultRdx
-                    & CPUID_7_0_EDX_CET_IBT) {
-                    reg_values[3].Reg32 |= CPUID_7_0_EDX_CET_IBT;
-                } else {
-                    reg_values[3].Reg32 &= ~CPUID_7_0_EDX_CET_IBT;
-                }
-
-                if (vcpu->exit_ctx.CpuidAccess.DefaultResultRcx
-                    & CPUID_7_0_ECX_CET_SHSTK) {
-                    reg_values[2].Reg32 |= CPUID_7_0_ECX_CET_SHSTK;
-                } else {
-                    reg_values[2].Reg32 &= ~CPUID_7_0_ECX_CET_SHSTK;
-                }
 
                 if (vcpu->exit_ctx.CpuidAccess.DefaultResultRcx
                     & CPUID_7_0_ECX_OSPKE) {
@@ -3523,11 +3174,15 @@ int whpx_vcpu_run(CPUState *cpu)
         case WHvRunVpExitReasonInvalidVpRegisterValue:
         case WHvRunVpExitReasonUnsupportedFeature:
         default:
-            error_report("WHPX: Unexpected VP exit code %d",
-                         vcpu->exit_ctx.ExitReason);
+            whpx_report_unexpected_exit(cpu, &vcpu->exit_ctx);
             whpx_get_registers(cpu, WHPX_LEVEL_FULL_STATE);
             bql_lock();
-            vm_stop(RUN_STATE_PAUSED);
+            /*
+             * As KVM does of a vCPU it cannot run on: where the guest was, and
+             * in what mode.
+             */
+            x86_cpu_dump_state(cpu, stderr, CPU_DUMP_CODE);
+            vm_stop(RUN_STATE_INTERNAL_ERROR);
             bql_unlock();
             break;
         }
@@ -3568,29 +3223,6 @@ int whpx_vcpu_run(CPUState *cpu)
  */
 
 static Error *whpx_migration_blocker;
-static NotifierWithReturn whpx_migration_notifier;
-static bool whpx_migration_notifier_added;
-
-static int whpx_migration_setup_notifier(NotifierWithReturn *notify,
-                                         MigrationEvent *e, Error **errp)
-{
-    if (e->type != MIG_EVENT_SETUP) {
-        return 0;
-    }
-    if (runstate_is_running()) {
-        error_setg(errp,
-                   "WHPX: live migration is not supported while the VM is running; "
-                   "stop the VM first");
-        return -1;
-    }
-    if (migrate_mode() != MIG_MODE_NORMAL ||
-        migrate_postcopy_ram() || migrate_background_snapshot()) {
-        error_setg(errp,
-                   "WHPX: only stopped-VM normal file suspend is supported");
-        return -1;
-    }
-    return 0;
-}
 
 static void whpx_cpu_update_state(void *opaque, bool running, RunState state)
 {
@@ -3616,9 +3248,10 @@ int whpx_init_vcpu(CPUState *cpu)
     int ret;
 
     /*
-     * WHPX lacks dirty-page tracking, so live migration and non-normal modes
-     * remain blocked. Only stopped-VM normal file suspend (stop -> migrate ->
-     * quit) is permitted and enforced both at migration entry and on setup.
+     * WHPX tracks the pages the guest writes only in a region a display logs
+     * (whpx_tracks), so live migration and non-normal modes remain blocked.
+     * Only stopped-VM normal file suspend (stop -> migrate -> quit) is
+     * permitted: qmp_migrate() refuses every other.
      */
     if (!whpx_migration_blocker) {
         unsigned non_normal_modes = (BIT(MIG_MODE__MAX) - 1) &
@@ -3633,11 +3266,6 @@ int whpx_init_vcpu(CPUState *cpu)
             ret = -EINVAL;
             goto error;
         }
-    }
-    if (!whpx_migration_notifier_added) {
-        migration_add_notifier(&whpx_migration_notifier,
-                               whpx_migration_setup_notifier);
-        whpx_migration_notifier_added = true;
     }
 
     vcpu = g_new0(AccelCPUState, 1);
@@ -4117,10 +3745,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
      * are implemented starting from Windows Server 2022 (build 20348).
      */
     if (FAILED(hr)) {
-        if (hr != WHV_E_UNKNOWN_CAPABILITY && hr != WHV_E_UNKNOWN_PROPERTY) {
-            warn_report("WHPX: Failed to get performance "
-                        "monitoring features, hr=%08lx", hr);
-        }
+        warn_report("WHPX: Failed to get performance "
+                    "monitoring features, hr=%08lx", hr);
         is_modern_os = false;
     } else {
         hr = whp_dispatch.WHvSetPartitionProperty(
@@ -4170,21 +3796,16 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
         }
     }
 
-    /*
-     * Probe 2-bank processor features first (supported on Win10 20H2+ /
-     * Server 2022 / Win11), and fall back to legacy 1-bank capability only
-     * if the host rejects the 2-bank query.
-     */
+    /* Set all the supported features, to follow the MSHV example */
     memset(&processor_features, 0, sizeof(WHV_PROCESSOR_FEATURES_BANKS));
     processor_features.BanksCount = 2;
 
-    bool have_feature_banks = false;
-    hr = whp_dispatch.WHvGetCapability(
-        WHvCapabilityCodeProcessorFeaturesBanks, &processor_features,
-        sizeof(WHV_PROCESSOR_FEATURES_BANKS), &whpx_cap_size);
-    if (SUCCEEDED(hr)) {
-        have_feature_banks = true;
-    } else {
+    if (whpx_is_legacy_os()) {
+        /*
+         * WHvCapabilityCodeProcessorFeaturesBanks is implemented starting
+         * from Windows 10 version 20H2 (19041). Fall back to the single-bank
+         * capability on earlier Windows 10 releases.
+         */
         WHV_PROCESSOR_FEATURES legacy_features = {0};
 
         processor_features.BanksCount = 1;
@@ -4192,19 +3813,27 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
             WHvCapabilityCodeProcessorFeatures, &legacy_features,
             sizeof(legacy_features), &whpx_cap_size);
         if (FAILED(hr)) {
-            error_report("WHPX: Failed to get processor features, hr=%08lx",
-                         hr);
+            warn_report("WHPX: Failed to get legacy processor features,"
+                        " hr=%08lx", hr);
+        } else {
+            processor_features.Bank0 = legacy_features;
+        }
+    } else {
+        hr = whp_dispatch.WHvGetCapability(
+            WHvCapabilityCodeProcessorFeaturesBanks, &processor_features,
+            sizeof(WHV_PROCESSOR_FEATURES_BANKS), &whpx_cap_size);
+        if (FAILED(hr)) {
+            error_report("WHPX: Failed to get processor features,"
+                " hr=%08lx", hr);
             ret = -ENOSPC;
             goto error;
         }
-        processor_features.Bank0 = legacy_features;
     }
 
     whpx_rdtsc_cap = processor_features.Bank0.RdtscpSupport;
     whpx_invpcid_cap = processor_features.Bank0.InvpcidSupport;
 
-    if (have_feature_banks && whpx->nested_virt_allowed &&
-        whpx_irqchip_in_kernel() &&
+    if (whpx->nested_virt_allowed && whpx_irqchip_in_kernel() &&
         processor_features.Bank1.NestedVirtSupport) {
         memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
         prop.NestedVirtualization = 1;
@@ -4248,7 +3877,12 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
         }
     }
 
-    if (have_feature_banks) {
+    /*
+     * The matching partition property is available on Windows 10 version
+     * 20H2 (19041). and later. Rely on the whpx_is_legacy_os() check to
+     * enable this code only on Server 2022 or Windows 11.
+     */
+    if (!whpx_is_legacy_os()) {
         hr = whp_dispatch.WHvSetPartitionProperty(
                 whpx->partition,
                 WHvPartitionPropertyCodeProcessorFeaturesBanks,
@@ -4256,18 +3890,6 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
                 sizeof(WHV_PROCESSOR_FEATURES_BANKS));
         if (FAILED(hr)) {
             error_report("WHPX: Failed to set processor features,"
-                " hr=%08lx", hr);
-            ret = -EINVAL;
-            goto error;
-        }
-    } else {
-        hr = whp_dispatch.WHvSetPartitionProperty(
-                whpx->partition,
-                WHvPartitionPropertyCodeProcessorFeatures,
-                &processor_features.Bank0,
-                sizeof(WHV_PROCESSOR_FEATURES));
-        if (FAILED(hr)) {
-            error_report("WHPX: Failed to set legacy processor features,"
                 " hr=%08lx", hr);
             ret = -EINVAL;
             goto error;
@@ -4386,12 +4008,6 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
      * We do not want to intercept any exceptions from the guest,
      * until we actually start debugging with gdb.
      */
-    if (whpx_is_legacy_os() && whpx_irqchip_in_kernel() && ms->smp.max_cpus > 1) {
-        WHV_EXTENDED_VM_EXITS exits = {};
-        hr = whp_dispatch.WHvGetCapability(WHvCapabilityCodeExtendedVmExits,
-                                           &exits, sizeof(exits), &whpx_cap_size);
-        whpx_forward_startup_ipis = SUCCEEDED(hr) && exits.X64ApicInitSipiExitTrap;
-    }
     whpx->exception_exit_bitmap = -1;
     hr = whpx_set_exception_exit_bitmap(0);
 
@@ -4410,7 +4026,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
 
     whpx->tsc_deadline_refused = whpx_tsc_deadline_refused(&processor_features);
 
-    whpx_memory_init();
+    whpx_memory_init(&features);
     whpx_init_emu();
 
     as->gdbstub.sstep_flags = SSTEP_ENABLE;

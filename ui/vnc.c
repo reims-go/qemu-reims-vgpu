@@ -828,14 +828,21 @@ static void vnc_dpy_switch(DisplayChangeListener *dcl,
     bool pageflip = vnc_check_pageflip(vd->ds, surface);
     VncState *vs;
 
-    vnc_abort_display_jobs(vd);
+    /*
+     * The jobs encode from the server surface, for a client's size and the
+     * guest surface's format. A page flip changes none of them, so the jobs
+     * go on: aborted at every flip, a job longer than a frame would never
+     * reach its client, and the main loop would wait for each.
+     */
+    if (!pageflip) {
+        vnc_abort_display_jobs(vd);
+        vd->guest.format = surface_format(surface);
+    }
     vd->ds = surface;
 
     /* guest surface */
     qemu_pixman_image_unref(vd->guest.fb);
     vd->guest.fb = pixman_image_ref(surface->image);
-    vd->guest.format = surface_format(surface);
-
 
     if (pageflip) {
         trace_vnc_server_dpy_pageflip(vd,
@@ -3551,6 +3558,12 @@ void vnc_display_free(VncDisplay *vd)
 
     vnc_stop_worker_thread(vd);
     qemu_console_unregister_listener(&vd->dcl);
+    /*
+     * The guest surface's image can be memory of its device's, which a
+     * device torn down after the displays waits for.
+     */
+    qemu_pixman_image_unref(vd->guest.fb);
+    qemu_pixman_image_unref(vd->server);
     qkbd_state_free(vd->kbd);
     qemu_del_vm_change_state_handler(vd->vmstate_handler_entry);
     kbd_layout_free(vd->kbd_layout);

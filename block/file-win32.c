@@ -30,6 +30,7 @@
 #include "qemu/memalign.h"
 #include "block/block-io.h"
 #include "block/block_int.h"
+#include "block/write-out.h"
 #include "qemu/module.h"
 #include "qemu/option.h"
 #include "block/raw-aio.h"
@@ -52,19 +53,21 @@ typedef struct RawWin32AIOData {
     size_t aio_nbytes;
     int64_t aio_offset;
     int aio_type;
-    bool overlapped;
 } RawWin32AIOData;
 
 typedef struct BDRVRawState {
     HANDLE hfile;
     int type;
     char drive_path[16]; /* format: "d:\" */
-    QEMUWin32AIOState *aio;
-    bool overlapped_threads;
     bool needs_alignment;
+    bool sparse;    /* the file was marked sparse, so its ranges can be freed */
+    bool no_holes;  /* its file system refused to */
     uint32_t probed_req_align;
     uint32_t probed_mem_align;
+    WriteOut write_out;
 } BDRVRawState;
+
+static int coroutine_fn raw_co_flush_file(BlockDriverState *bs);
 
 typedef struct BDRVRawReopenState {
     HANDLE hfile;
@@ -94,27 +97,25 @@ static void win32_worker_state_destroy(gpointer data)
     if (!st) {
         return;
     }
-    if (st->io_event) {
-        CloseHandle(st->io_event);
-    }
+    CloseHandle(st->io_event);
     qemu_vfree(st->bounce_buf);
     g_free(st);
 }
 
 static GPrivate worker_io_state = G_PRIVATE_INIT(win32_worker_state_destroy);
 
-static Win32WorkerState *get_worker_io_state(bool need_event)
+static Win32WorkerState *get_worker_io_state(void)
 {
     Win32WorkerState *st = g_private_get(&worker_io_state);
     if (!st) {
-        st = g_new0(Win32WorkerState, 1);
-        g_private_set(&worker_io_state, st);
-    }
-    if (need_event && !st->io_event) {
-        st->io_event = CreateEvent(NULL, TRUE, FALSE, NULL);
-        if (!st->io_event) {
+        HANDLE io_event = CreateEvent(NULL, TRUE, FALSE, NULL);
+
+        if (!io_event) {
             return NULL;
         }
+        st = g_new0(Win32WorkerState, 1);
+        st->io_event = io_event;
+        g_private_set(&worker_io_state, st);
     }
     return st;
 }
@@ -188,12 +189,13 @@ static bool win32_refused_for_now(DWORD err)
            err == ERROR_NOT_ENOUGH_QUOTA;
 }
 
-static int win32_rw_chunk(HANDLE hfile, bool is_read, bool overlapped,
-                          HANDLE ev, uint64_t file_offset, void *buf,
-                          DWORD len, DWORD *count_out)
+/* Every handle here is opened with FILE_FLAG_OVERLAPPED (raw_parse_flags). */
+static int win32_rw_chunk(HANDLE hfile, bool is_read, HANDLE ev,
+                          uint64_t file_offset, void *buf, DWORD len,
+                          DWORD *count_out)
 {
     OVERLAPPED ov;
-    DWORD count, err, wait_ms = 1, waited_ms = 0;
+    DWORD count = 0, err, wait_ms = 1, waited_ms = 0;
     BOOL ok;
 
     for (;;) {
@@ -202,11 +204,10 @@ static int win32_rw_chunk(HANDLE hfile, bool is_read, bool overlapped,
             .OffsetHigh = (DWORD)(file_offset >> 32),
             .hEvent = ev,
         };
-        count = 0;
         if (is_read) {
-            ok = ReadFile(hfile, buf, len, overlapped ? NULL : &count, &ov);
+            ok = ReadFile(hfile, buf, len, NULL, &ov);
         } else {
-            ok = WriteFile(hfile, buf, len, overlapped ? NULL : &count, &ov);
+            ok = WriteFile(hfile, buf, len, NULL, &ov);
         }
         err = ok ? ERROR_SUCCESS : GetLastError();
         if (!win32_refused_for_now(err) || waited_ms >= WIN32_RETRY_MS) {
@@ -223,30 +224,11 @@ static int win32_rw_chunk(HANDLE hfile, bool is_read, bool overlapped,
                           (unsigned long)waited_ms, (unsigned long)err);
     }
 
-    if (overlapped) {
-        if (!ok && err != ERROR_IO_PENDING) {
-            if (is_read && err == ERROR_HANDLE_EOF) {
-                *count_out = 0;
-                return 0;
-            }
-            return win32_error_to_errno(err);
-        }
-        if (!GetOverlappedResult(hfile, &ov, &count, TRUE)) {
-            err = GetLastError();
-            if (is_read && err == ERROR_HANDLE_EOF) {
-                if (count > len) {
-                    return -EIO;
-                }
-                *count_out = count;
-                return 0;
-            }
-            return win32_error_to_errno(err);
-        }
-    } else if (!ok) {
-        if (is_read && err == ERROR_HANDLE_EOF) {
-            *count_out = 0;
-            return 0;
-        }
+    if (ok || err == ERROR_IO_PENDING) {
+        ok = GetOverlappedResult(hfile, &ov, &count, TRUE);
+        err = ok ? ERROR_SUCCESS : GetLastError();
+    }
+    if (!ok && !(is_read && err == ERROR_HANDLE_EOF)) {
         return win32_error_to_errno(err);
     }
 
@@ -268,19 +250,15 @@ static int handle_aiocb_rw(RawWin32AIOData *aiocb, size_t *transferred)
     int niov = aiocb->bounce_buf ? 1 : qiov->niov;
     bool is_read = (aiocb->aio_type & QEMU_AIO_TYPE_MASK) == QEMU_AIO_READ;
     Win32WorkerState *st;
-    HANDLE ev = NULL;
 
     *transferred = 0;
     if (niov <= 0 || aiocb->aio_nbytes == 0) {
         return 0;
     }
 
-    st = get_worker_io_state(aiocb->overlapped);
-    if (aiocb->overlapped) {
-        if (!st) {
-            return -ENOMEM;
-        }
-        ev = st->io_event;
+    st = get_worker_io_state();
+    if (!st) {
+        return -ENOMEM;
     }
 
     /*
@@ -290,7 +268,7 @@ static int handle_aiocb_rw(RawWin32AIOData *aiocb, size_t *transferred)
      * ReadFile/WriteFile instead of dozens or hundreds of serial 4 KiB
      * syscalls.
      */
-    if (!aiocb->bounce_buf && niov > 1 && st) {
+    if (!aiocb->bounce_buf && niov > 1) {
         size_t need = MIN(aiocb->aio_nbytes, (size_t)WIN32_BOUNCE_MAX_BYTES);
         void *bounce = get_worker_bounce_buf(st, need);
         if (bounce) {
@@ -304,8 +282,8 @@ static int handle_aiocb_rw(RawWin32AIOData *aiocb, size_t *transferred)
                     iov_to_buf(qiov->iov, qiov->niov, *transferred,
                                bounce, chunk);
                 }
-                ret = win32_rw_chunk(aiocb->hfile, is_read, aiocb->overlapped,
-                                     ev, aiocb->aio_offset + *transferred,
+                ret = win32_rw_chunk(aiocb->hfile, is_read, st->io_event,
+                                     aiocb->aio_offset + *transferred,
                                      bounce, chunk, &count);
                 if (ret < 0) {
                     put_worker_bounce_buf(st);
@@ -334,8 +312,8 @@ static int handle_aiocb_rw(RawWin32AIOData *aiocb, size_t *transferred)
         if (len == 0) {
             continue;
         }
-        ret = win32_rw_chunk(aiocb->hfile, is_read, aiocb->overlapped, ev,
-                             offset, iov[i].iov_base, len, &count);
+        ret = win32_rw_chunk(aiocb->hfile, is_read, st->io_event, offset,
+                             iov[i].iov_base, len, &count);
         if (ret < 0) {
             return ret;
         }
@@ -391,22 +369,13 @@ static int aio_worker(void *arg)
 static int coroutine_fn paio_co_submit(BlockDriverState *bs, HANDLE hfile,
         int64_t offset, QEMUIOVector *qiov, int64_t bytes, int type)
 {
-    BDRVRawState *s = bs->opaque;
     RawWin32AIOData acb = {
         .hfile = hfile,
         .aio_type = type,
         .aio_offset = offset,
         .qiov = qiov,
-        .overlapped = s->overlapped_threads,
     };
     int ret;
-
-    /*
-     * win32_rw_chunk picks its overlapped or synchronous branch by
-     * acb.overlapped, which matches the handle only because reads and writes
-     * of a handle on native AIO never come here: only its flushes do.
-     */
-    assert(!s->aio || (type & QEMU_AIO_TYPE_MASK) == QEMU_AIO_FLUSH);
 
     if (bytes < 0 || bytes > BDRV_REQUEST_MAX_BYTES ||
         (qiov && qiov->size != (uint64_t)bytes)) {
@@ -437,39 +406,136 @@ static int coroutine_fn paio_co_submit(BlockDriverState *bs, HANDLE hfile,
     return ret;
 }
 
+/*
+ * Sends @hfile, an overlapped handle, a control and waits for it. -ENOTSUP
+ * where its file system or device has no such control.
+ */
+static int win32_ioctl(HANDLE hfile, DWORD code, void *in, DWORD in_size,
+                       void *out, DWORD out_size)
+{
+    Win32WorkerState *st = get_worker_io_state();
+    OVERLAPPED ov = { 0 };
+    DWORD returned = 0, err;
+
+    if (!st) {
+        return -ENOMEM;
+    }
+    ov.hEvent = st->io_event;
+    if (DeviceIoControl(hfile, code, in, in_size, out, out_size, &returned,
+                        &ov)) {
+        return 0;
+    }
+    err = GetLastError();
+    if (err == ERROR_IO_PENDING) {
+        if (GetOverlappedResult(hfile, &ov, &returned, TRUE)) {
+            return 0;
+        }
+        err = GetLastError();
+    }
+    switch (err) {
+    case ERROR_INVALID_FUNCTION:
+    case ERROR_NOT_SUPPORTED:
+    case ERROR_CALL_NOT_IMPLEMENTED:
+        return -ENOTSUP;
+    default:
+        return win32_error_to_errno(err);
+    }
+}
+
+typedef struct RawWin32FreeData {
+    BDRVRawState *s;
+    int64_t offset;
+    int64_t bytes;
+    bool write_zeroes;
+} RawWin32FreeData;
+
+/*
+ * Frees a range of the file: it reads as zeros from then on, and the file
+ * system takes back the space of each whole unit of its in the range (64 KiB
+ * on NTFS with clusters of 4 KiB). The file keeps its length.
+ *
+ * FSCTL_SET_ZERO_DATA frees space in a sparse file alone, and in any other
+ * writes the zeros, so the file is marked sparse first. One QEMU created is
+ * (raw_co_create), but a copy of it need not be. A file system with no sparse
+ * files, such as exFAT, refuses the mark: -ENOTSUP, then and from then on.
+ */
+static int win32_free_worker(void *opaque)
+{
+    RawWin32FreeData *data = opaque;
+    BDRVRawState *s = data->s;
+    FILE_ZERO_DATA_INFORMATION range = {
+        .FileOffset.QuadPart = data->offset,
+        .BeyondFinalZero.QuadPart = data->offset + data->bytes,
+    };
+    LARGE_INTEGER size;
+    int ret = 0;
+
+    if (qatomic_read(&s->no_holes)) {
+        return -ENOTSUP;
+    }
+    /* A write of zeros past the file's end extends it, which this would not. */
+    if (data->write_zeroes &&
+        (!GetFileSizeEx(s->hfile, &size) ||
+         size.QuadPart < range.BeyondFinalZero.QuadPart)) {
+        return -ENOTSUP;
+    }
+    if (!qatomic_read(&s->sparse)) {
+        ret = win32_ioctl(s->hfile, FSCTL_SET_SPARSE, NULL, 0, NULL, 0);
+        if (ret == 0) {
+            qatomic_set(&s->sparse, true);
+        }
+    }
+    if (ret == 0) {
+        ret = win32_ioctl(s->hfile, FSCTL_SET_ZERO_DATA, &range,
+                          sizeof(range), NULL, 0);
+    }
+    if (ret == -ENOTSUP) {
+        qatomic_set(&s->no_holes, true);
+    }
+    /*
+     * The block layer writes the zeros where this can't, and that write says
+     * what is wrong with the file, if anything is.
+     */
+    return ret < 0 && data->write_zeroes ? -ENOTSUP : ret;
+}
+
+static int coroutine_fn raw_co_pdiscard(BlockDriverState *bs,
+                                        int64_t offset, int64_t bytes)
+{
+    RawWin32FreeData data = {
+        .s = bs->opaque,
+        .offset = offset,
+        .bytes = bytes,
+    };
+
+    trace_file_paio_submit(&data, NULL, offset, bytes, QEMU_AIO_DISCARD);
+    return thread_pool_submit_co(win32_free_worker, &data);
+}
+
+static int coroutine_fn raw_co_pwrite_zeroes(BlockDriverState *bs,
+                                             int64_t offset, int64_t bytes,
+                                             BdrvRequestFlags flags)
+{
+    RawWin32FreeData data = {
+        .s = bs->opaque,
+        .offset = offset,
+        .bytes = bytes,
+        .write_zeroes = true,
+    };
+
+    /* The caller wants the range to keep its space: its zeros are written. */
+    if (!(flags & BDRV_REQ_MAY_UNMAP)) {
+        return -ENOTSUP;
+    }
+    trace_file_paio_submit(&data, NULL, offset, bytes, QEMU_AIO_WRITE_ZEROES);
+    return thread_pool_submit_co(win32_free_worker, &data);
+}
+
 static int set_sparse(int fd)
 {
     DWORD returned;
     return (int) DeviceIoControl((HANDLE)_get_osfhandle(fd), FSCTL_SET_SPARSE,
                                  NULL, 0, NULL, 0, &returned, NULL);
-}
-
-static void raw_drain_begin(BlockDriverState *bs)
-{
-    BDRVRawState *s = bs->opaque;
-
-    if (s->aio) {
-        win32_aio_flush(s->aio);
-    }
-}
-
-static void raw_detach_aio_context(BlockDriverState *bs)
-{
-    BDRVRawState *s = bs->opaque;
-
-    if (s->aio) {
-        win32_aio_detach_aio_context(s->aio, bdrv_get_aio_context(bs));
-    }
-}
-
-static void raw_attach_aio_context(BlockDriverState *bs,
-                                   AioContext *new_context)
-{
-    BDRVRawState *s = bs->opaque;
-
-    if (s->aio) {
-        win32_aio_attach_aio_context(s->aio, new_context);
-    }
 }
 
 typedef struct RawIoStatusBlock {
@@ -507,7 +573,6 @@ static bool raw_query_fs_sector_size(HANDLE hfile, uint32_t *logical)
     if (!query_vol) {
         return false;
     }
-    /* Called before hfile is attached to an IOCP. */
     status = query_vol(hfile, &iosb, &info, sizeof(info),
                        RAW_FILE_FS_SIZE_INFORMATION);
     if (status == (LONG)STATUS_PENDING) {
@@ -640,111 +705,11 @@ static int raw_probe_direct_alignment(HANDLE hfile, const char *drive_path,
     return 0;
 }
 
-static BOOL win32_device_ioctl_sync(HANDLE hfile, DWORD code,
-                                    void *in, DWORD in_len,
-                                    void *out, DWORD out_len,
-                                    DWORD *returned, bool is_overlapped)
-{
-    DWORD dummy = 0;
-    DWORD *ret_ptr = returned ? returned : &dummy;
-
-    if (!is_overlapped) {
-        return DeviceIoControl(hfile, code, in, in_len, out, out_len,
-                               ret_ptr, NULL);
-    }
-
-    HANDLE evt = CreateEvent(NULL, TRUE, FALSE, NULL);
-    if (!evt) {
-        return FALSE;
-    }
-    /*
-     * Setting bit 0 of hEvent prevents Windows from posting a completion
-     * packet to the IOCP handle used by win32-aio's waiter thread.
-     */
-    OVERLAPPED ov = {
-        .hEvent = (HANDLE)((uintptr_t)evt | 1),
-    };
-    BOOL ok = DeviceIoControl(hfile, code, in, in_len, out, out_len,
-                              ret_ptr, &ov);
-    if (!ok && GetLastError() == ERROR_IO_PENDING) {
-        ok = GetOverlappedResult(hfile, &ov, ret_ptr, TRUE);
-    }
-    DWORD saved_err = ok ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(evt);
-    if (!ok) {
-        SetLastError(saved_err);
-    }
-    return ok;
-}
-
-static int hdev_probe_alignment(HANDLE hfile, const char *filename,
-                                bool is_overlapped,
-                                uint32_t *req_align, uint32_t *mem_align,
-                                Error **errp)
-{
-    uint32_t logical = BDRV_SECTOR_SIZE;
-    uint32_t physical = 0;
-    uint64_t file_align = 0;
-    STORAGE_PROPERTY_QUERY query = {
-        .PropertyId = StorageAccessAlignmentProperty,
-        .QueryType = PropertyStandardQuery,
-    };
-    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR align_desc = { 0 };
-    DISK_GEOMETRY_EX dg = { 0 };
-    FILE_ALIGNMENT_INFO fai = { 0 };
-    DWORD returned = 0;
-
-    if (win32_device_ioctl_sync(hfile, IOCTL_STORAGE_QUERY_PROPERTY,
-                                &query, sizeof(query),
-                                &align_desc, sizeof(align_desc),
-                                &returned, is_overlapped) &&
-        returned >= sizeof(align_desc) &&
-        align_desc.Size >= sizeof(align_desc)) {
-        if (align_desc.BytesPerLogicalSector >= BDRV_SECTOR_SIZE &&
-            align_desc.BytesPerLogicalSector <= BDRV_MAX_ALIGNMENT &&
-            is_power_of_2(align_desc.BytesPerLogicalSector)) {
-            logical = align_desc.BytesPerLogicalSector;
-        }
-        if (align_desc.BytesPerPhysicalSector >= logical &&
-            align_desc.BytesPerPhysicalSector <= BDRV_MAX_ALIGNMENT &&
-            is_power_of_2(align_desc.BytesPerPhysicalSector)) {
-            physical = align_desc.BytesPerPhysicalSector;
-        }
-    } else if (win32_device_ioctl_sync(hfile, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
-                                       NULL, 0, &dg, sizeof(dg),
-                                       &returned, is_overlapped)) {
-        if (dg.Geometry.BytesPerSector >= BDRV_SECTOR_SIZE &&
-            dg.Geometry.BytesPerSector <= BDRV_MAX_ALIGNMENT &&
-            is_power_of_2(dg.Geometry.BytesPerSector)) {
-            logical = dg.Geometry.BytesPerSector;
-        }
-    }
-
-    if (GetFileInformationByHandleEx(hfile, FileAlignmentInfo,
-                                     &fai, sizeof(fai))) {
-        uint64_t a = (uint64_t)fai.AlignmentRequirement + 1;
-        if (is_power_of_2(a) && a <= BDRV_MAX_ALIGNMENT) {
-            file_align = a;
-        }
-    }
-
-    *req_align = logical;
-    *mem_align = MAX(logical, MAX(physical, MAX((uint32_t)file_align,
-                                                (uint32_t)qemu_real_host_page_size())));
-    if (*mem_align > BDRV_MAX_ALIGNMENT) {
-        *mem_align = BDRV_MAX_ALIGNMENT;
-    }
-    return 0;
-}
-
 static void raw_probe_alignment(BlockDriverState *bs, Error **errp)
 {
     BDRVRawState *s = bs->opaque;
 
     bs->bl.request_alignment = s->needs_alignment ? s->probed_req_align : 1;
-    if (s->type == FTYPE_HARDDISK || s->type == FTYPE_CD) {
-        bs->bl.has_variable_length = true;
-    }
     if (s->needs_alignment) {
         bs->bl.min_mem_alignment = s->probed_mem_align;
         bs->bl.opt_mem_alignment = MAX(s->probed_mem_align,
@@ -752,8 +717,7 @@ static void raw_probe_alignment(BlockDriverState *bs, Error **errp)
     }
 }
 
-static void raw_parse_flags(int flags, bool use_aio, int *access_flags,
-                            DWORD *overlapped)
+static void raw_parse_flags(int flags, int *access_flags, DWORD *overlapped)
 {
     assert(access_flags != NULL);
     assert(overlapped != NULL);
@@ -764,10 +728,8 @@ static void raw_parse_flags(int flags, bool use_aio, int *access_flags,
         *access_flags = GENERIC_READ;
     }
 
-    *overlapped = FILE_ATTRIBUTE_NORMAL;
-    if (use_aio) {
-        *overlapped |= FILE_FLAG_OVERLAPPED;
-    }
+    /* so that the pool's workers read and write one handle at the same time */
+    *overlapped = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED;
     if (flags & BDRV_O_NOCACHE) {
         *overlapped |= FILE_FLAG_NO_BUFFERING;
     }
@@ -791,7 +753,7 @@ static QemuOptsList raw_runtime_opts = {
         {
             .name = "aio",
             .type = QEMU_OPT_STRING,
-            .help = "host AIO implementation (threads, native)",
+            .help = "host AIO implementation (threads)",
         },
         {
             .name = "locking",
@@ -802,24 +764,19 @@ static QemuOptsList raw_runtime_opts = {
     },
 };
 
-static bool get_aio_option(QemuOpts *opts, int flags, Error **errp)
+static bool check_aio_option(QemuOpts *opts, int flags, Error **errp)
 {
-    BlockdevAioOptions aio, aio_default;
+    const char *aio = qemu_opt_get(opts, "aio");
 
-    aio_default = (flags & BDRV_O_NATIVE_AIO) ? BLOCKDEV_AIO_OPTIONS_NATIVE
-                                              : BLOCKDEV_AIO_OPTIONS_THREADS;
-    aio = qapi_enum_parse(&BlockdevAioOptions_lookup, qemu_opt_get(opts, "aio"),
-                          aio_default, errp);
-
-    switch (aio) {
-    case BLOCKDEV_AIO_OPTIONS_NATIVE:
-        return true;
-    case BLOCKDEV_AIO_OPTIONS_THREADS:
-        return false;
-    default:
-        error_setg(errp, "Invalid AIO option");
+    if (!aio) {
+        aio = flags & BDRV_O_NATIVE_AIO ? "native" : "threads";
     }
-    return false;
+    if (strcmp(aio, "threads") != 0) {
+        error_setg(errp, "aio=%s is not supported on Windows, only aio=threads",
+                   aio);
+        return false;
+    }
+    return true;
 }
 
 static int raw_open(BlockDriverState *bs, QDict *options, int flags,
@@ -831,7 +788,6 @@ static int raw_open(BlockDriverState *bs, QDict *options, int flags,
     QemuOpts *opts;
     Error *local_err = NULL;
     const char *filename;
-    bool use_aio;
     OnOffAuto locking;
     int ret;
 
@@ -865,16 +821,12 @@ static int raw_open(BlockDriverState *bs, QDict *options, int flags,
 
     filename = qemu_opt_get(opts, "filename");
 
-    use_aio = get_aio_option(opts, flags, &local_err);
-    if (local_err) {
-        error_propagate(errp, local_err);
+    if (!check_aio_option(opts, flags, errp)) {
         ret = -EINVAL;
         goto fail;
     }
 
-    s->overlapped_threads = !use_aio;
-    raw_parse_flags(flags, use_aio || s->overlapped_threads,
-                    &access_flags, &overlapped);
+    raw_parse_flags(flags, &access_flags, &overlapped);
 
     s->hfile = CreateFile(filename, access_flags,
                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
@@ -901,38 +853,17 @@ static int raw_open(BlockDriverState *bs, QDict *options, int flags,
         }
     }
 
-    if (use_aio) {
-        s->aio = win32_aio_init();
-        if (s->aio == NULL) {
-            DWORD err = GetLastError();
-
-            error_setg_win32(errp, err, "Could not initialize AIO");
-            ret = win32_error_to_errno(err);
-            goto fail_handle;
-        }
-
-        ret = win32_aio_attach(s->aio, s->hfile);
-        if (ret < 0) {
-            error_setg_win32(errp, GetLastError(), "Could not enable AIO");
-            goto fail_handle;
-        }
-
-        win32_aio_attach_aio_context(s->aio, bdrv_get_aio_context(bs));
-    }
-
     /* When extending regular files, we get zeros from the OS */
     bs->supported_truncate_flags = BDRV_REQ_ZERO_WRITE;
+    bs->supported_zero_flags = BDRV_REQ_MAY_UNMAP;
 
+    write_out_init(&s->write_out, bs, raw_co_flush_file);
     qemu_opts_del(opts);
     return 0;
 
 fail_handle:
     CloseHandle(s->hfile);
     s->hfile = INVALID_HANDLE_VALUE;
-    if (s->aio) {
-        win32_aio_cleanup(s->aio);
-        s->aio = NULL;
-    }
 fail:
     qemu_opts_del(opts);
     return ret;
@@ -945,10 +876,6 @@ static int coroutine_fn raw_co_preadv(BlockDriverState *bs,
 {
     BDRVRawState *s = bs->opaque;
 
-    if (s->aio) {
-        return win32_aio_co_submit(bs, s->aio, s->hfile, offset, bytes, qiov,
-                                   QEMU_AIO_READ);
-    }
     return paio_co_submit(bs, s->hfile, offset, qiov, bytes, QEMU_AIO_READ);
 }
 
@@ -958,43 +885,61 @@ static int coroutine_fn raw_co_pwritev(BlockDriverState *bs,
                                         BdrvRequestFlags flags)
 {
     BDRVRawState *s = bs->opaque;
+    int ret;
 
-    if (s->aio) {
-        return win32_aio_co_submit(bs, s->aio, s->hfile, offset, bytes, qiov,
-                                   QEMU_AIO_WRITE);
+    ret = paio_co_submit(bs, s->hfile, offset, qiov, bytes, QEMU_AIO_WRITE);
+    if (ret == 0) {
+        write_out_wrote(&s->write_out, offset, bytes);
     }
-    return paio_co_submit(bs, s->hfile, offset, qiov, bytes, QEMU_AIO_WRITE);
+    return ret;
 }
 
-static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
+static int coroutine_fn raw_co_flush_file(BlockDriverState *bs)
 {
     BDRVRawState *s = bs->opaque;
 
     return paio_co_submit(bs, s->hfile, 0, NULL, 0, QEMU_AIO_FLUSH);
 }
 
+static int coroutine_fn raw_co_flush_to_disk(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+
+    return write_out_flush(&s->write_out);
+}
+
+static void coroutine_fn raw_co_wait_write_out(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+
+    write_out_wait(&s->write_out);
+}
+
 static void raw_close(BlockDriverState *bs)
 {
     BDRVRawState *s = bs->opaque;
 
-    if (s->aio) {
-        win32_aio_detach_aio_context(s->aio, bdrv_get_aio_context(bs));
-    }
+    write_out_destroy(&s->write_out);
     CloseHandle(s->hfile);
-    if (s->aio) {
-        win32_aio_cleanup(s->aio);
-        s->aio = NULL;
-    }
     if (bs->open_flags & BDRV_O_TEMPORARY) {
         unlink(bs->filename);
     }
 }
 
-static int raw_set_eof(HANDLE file, int64_t offset, Error **errp)
+static int coroutine_fn raw_co_truncate(BlockDriverState *bs, int64_t offset,
+                                        bool exact, PreallocMode prealloc,
+                                        BdrvRequestFlags flags, Error **errp)
 {
+    BDRVRawState *s = bs->opaque;
     FILE_END_OF_FILE_INFO info = { .EndOfFile.QuadPart = offset };
 
-    if (!SetFileInformationByHandle(file, FileEndOfFileInfo,
+    if (prealloc != PREALLOC_MODE_OFF) {
+        error_setg(errp, "Unsupported preallocation mode '%s'",
+                   PreallocMode_str(prealloc));
+        return -ENOTSUP;
+    }
+
+    if (!SetFileInformationByHandle(s->hfile, FileEndOfFileInfo,
                                     &info, sizeof(info))) {
         DWORD err = GetLastError();
 
@@ -1004,28 +949,13 @@ static int raw_set_eof(HANDLE file, int64_t offset, Error **errp)
     return 0;
 }
 
-static int coroutine_fn raw_co_truncate(BlockDriverState *bs, int64_t offset,
-                                        bool exact, PreallocMode prealloc,
-                                        BdrvRequestFlags flags, Error **errp)
-{
-    BDRVRawState *s = bs->opaque;
-
-    if (prealloc != PREALLOC_MODE_OFF) {
-        error_setg(errp, "Unsupported preallocation mode '%s'",
-                   PreallocMode_str(prealloc));
-        return -ENOTSUP;
-    }
-    return raw_set_eof(s->hfile, offset, errp);
-}
-
 static int64_t coroutine_fn raw_co_getlength(BlockDriverState *bs)
 {
     BDRVRawState *s = bs->opaque;
     LARGE_INTEGER l;
     ULARGE_INTEGER available, total, total_free;
     DISK_GEOMETRY_EX dg;
-    DWORD count;
-    BOOL status;
+    int ret;
 
     switch(s->type) {
     case FTYPE_FILE:
@@ -1038,25 +968,14 @@ static int64_t coroutine_fn raw_co_getlength(BlockDriverState *bs)
             return -EIO;
         l.QuadPart = total.QuadPart;
         break;
-    case FTYPE_HARDDISK: {
-        GET_LENGTH_INFORMATION gli = { 0 };
-        bool is_overlapped = s->aio != NULL;
-
-        if (win32_device_ioctl_sync(s->hfile, IOCTL_DISK_GET_LENGTH_INFO,
-                                    NULL, 0, &gli, sizeof(gli),
-                                    &count, is_overlapped)) {
-            l = gli.Length;
-            break;
+    case FTYPE_HARDDISK:
+        ret = win32_ioctl(s->hfile, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                          NULL, 0, &dg, sizeof(dg));
+        if (ret < 0) {
+            return ret;
         }
-        status = win32_device_ioctl_sync(s->hfile, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
-                                         NULL, 0, &dg, sizeof(dg),
-                                         &count, is_overlapped);
-        if (status != 0) {
-            l = dg.DiskSize;
-            break;
-        }
-        return -EIO;
-    }
+        l = dg.DiskSize;
+        break;
     default:
         return -EIO;
     }
@@ -1091,8 +1010,7 @@ static int64_t coroutine_fn raw_co_get_allocated_file_size(BlockDriverState *bs)
 static int raw_co_create(BlockdevCreateOptions *options, Error **errp)
 {
     BlockdevCreateOptionsFile *file_opts;
-    HANDLE file;
-    int fd, ret;
+    int fd;
 
     assert(options->driver == BLOCKDEV_DRIVER_FILE);
     file_opts = &options->u.file;
@@ -1109,29 +1027,13 @@ static int raw_co_create(BlockdevCreateOptions *options, Error **errp)
     fd = qemu_create(file_opts->filename, O_WRONLY | O_TRUNC | O_BINARY,
                      0644, errp);
     if (fd < 0) {
-        return errno ? -errno : -EIO;
+        return -EIO;
     }
     set_sparse(fd);
-    file = (HANDLE)_get_osfhandle(fd);
-    if (file == INVALID_HANDLE_VALUE) {
-        int handle_errno = errno;
+    ftruncate(fd, file_opts->size);
+    qemu_close(fd);
 
-        ret = handle_errno ? -handle_errno : -EIO;
-        error_setg_errno(errp, -ret, "Could not get file handle");
-    } else {
-        ret = raw_set_eof(file, file_opts->size, errp);
-    }
-
-    if (qemu_close(fd) < 0) {
-        int close_errno = errno;
-
-        if (!ret) {
-            ret = close_errno ? -close_errno : -EIO;
-            error_setg_errno(errp, -ret, "Could not close '%s'",
-                             file_opts->filename);
-        }
-    }
-    return ret;
+    return 0;
 }
 
 static int coroutine_fn GRAPH_RDLOCK
@@ -1168,8 +1070,8 @@ static int raw_reopen_prepare(BDRVReopenState *state,
     DWORD overlapped;
     int ret;
 
-    if (s->type != FTYPE_FILE && s->type != FTYPE_HARDDISK) {
-        error_setg(errp, "Can only reopen files and harddisk devices");
+    if (s->type != FTYPE_FILE) {
+        error_setg(errp, "Can only reopen files");
         return -EINVAL;
     }
 
@@ -1182,8 +1084,7 @@ static int raw_reopen_prepare(BDRVReopenState *state,
      * that their values did not change.
      */
 
-    raw_parse_flags(state->flags, s->aio != NULL || s->overlapped_threads,
-                    &access_flags, &overlapped);
+    raw_parse_flags(state->flags, &access_flags, &overlapped);
     rs->hfile = CreateFile(state->bs->filename, access_flags,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                            OPEN_EXISTING, overlapped, NULL);
@@ -1201,27 +1102,12 @@ static int raw_reopen_prepare(BDRVReopenState *state,
         goto fail;
     }
 
-    rs->needs_alignment = (s->type == FTYPE_HARDDISK) || (state->flags & BDRV_O_NOCACHE);
+    rs->needs_alignment = state->flags & BDRV_O_NOCACHE;
     if (rs->needs_alignment) {
-        if (s->type == FTYPE_HARDDISK) {
-            ret = hdev_probe_alignment(rs->hfile, state->bs->filename,
-                                       s->aio != NULL,
-                                       &rs->probed_req_align,
-                                       &rs->probed_mem_align, errp);
-        } else {
-            ret = raw_probe_direct_alignment(rs->hfile, state->bs->filename,
-                                              &rs->probed_req_align,
-                                              &rs->probed_mem_align, errp);
-        }
+        ret = raw_probe_direct_alignment(rs->hfile, state->bs->filename,
+                                          &rs->probed_req_align,
+                                          &rs->probed_mem_align, errp);
         if (ret < 0) {
-            goto fail_handle;
-        }
-    }
-
-    if (s->aio) {
-        ret = win32_aio_attach(s->aio, rs->hfile);
-        if (ret < 0) {
-            error_setg_win32(errp, GetLastError(), "Could not enable AIO");
             goto fail_handle;
         }
     }
@@ -1302,10 +1188,9 @@ BlockDriver bdrv_file = {
     .bdrv_co_preadv          = raw_co_preadv,
     .bdrv_co_pwritev         = raw_co_pwritev,
     .bdrv_co_flush_to_disk   = raw_co_flush_to_disk,
-
-    .bdrv_drain_begin = raw_drain_begin,
-    .bdrv_detach_aio_context = raw_detach_aio_context,
-    .bdrv_attach_aio_context = raw_attach_aio_context,
+    .bdrv_co_wait_write_out  = raw_co_wait_write_out,
+    .bdrv_co_pdiscard        = raw_co_pdiscard,
+    .bdrv_co_pwrite_zeroes   = raw_co_pwrite_zeroes,
 
     .bdrv_co_truncate   = raw_co_truncate,
     .bdrv_co_getlength  = raw_co_getlength,
@@ -1346,12 +1231,8 @@ static int find_device_type(BlockDriverState *bs, const char *filename)
 
     if (strstart(filename, "\\\\.\\", &p) ||
         strstart(filename, "//./", &p)) {
-        if (stristart(p, "PhysicalDrive", NULL) ||
-            stristart(p, "HarddiskVolume", NULL) ||
-            stristart(p, "Harddisk", NULL) ||
-            stristart(p, "Volume{", NULL)) {
+        if (stristart(p, "PhysicalDrive", NULL))
             return FTYPE_HARDDISK;
-        }
         snprintf(s->drive_path, sizeof(s->drive_path), "%c:\\", p[0]);
         type = GetDriveType(s->drive_path);
         switch (type) {
@@ -1363,10 +1244,6 @@ static int find_device_type(BlockDriverState *bs, const char *filename)
         default:
             return FTYPE_FILE;
         }
-    } else if ((strstart(filename, "\\\\?\\", &p) ||
-                strstart(filename, "//?/", &p)) &&
-               stristart(p, "Volume{", NULL)) {
-        return FTYPE_HARDDISK;
     } else {
         return FTYPE_FILE;
     }
@@ -1387,6 +1264,13 @@ static void hdev_parse_filename(const char *filename, QDict *options,
     bdrv_parse_filename_strip_prefix(filename, "host_device:", options);
 }
 
+static void hdev_refresh_limits(BlockDriverState *bs, Error **errp)
+{
+    /* XXX Does Windows support AIO on less than 512-byte alignment? */
+    bs->bl.request_alignment = 512;
+    bs->bl.has_variable_length = true;
+}
+
 static int hdev_open(BlockDriverState *bs, QDict *options, int flags,
                      Error **errp)
 {
@@ -1396,10 +1280,7 @@ static int hdev_open(BlockDriverState *bs, QDict *options, int flags,
     DWORD overlapped;
     char device_name[64];
 
-    Error *local_err = NULL;
     const char *filename;
-    bool use_aio;
-    OnOffAuto locking;
 
     QemuOpts *opts = qemu_opts_create(&raw_runtime_opts, NULL, 0,
                                       &error_abort);
@@ -1408,31 +1289,9 @@ static int hdev_open(BlockDriverState *bs, QDict *options, int flags,
         goto done;
     }
 
-    locking = qapi_enum_parse(&OnOffAuto_lookup,
-                              qemu_opt_get(opts, "locking"),
-                              ON_OFF_AUTO_AUTO, &local_err);
-    if (local_err) {
-        error_propagate(errp, local_err);
-        ret = -EINVAL;
-        goto done;
-    }
-    switch (locking) {
-    case ON_OFF_AUTO_ON:
-        error_setg(errp, "locking=on is not supported on Windows");
-        ret = -EINVAL;
-        goto done;
-    case ON_OFF_AUTO_OFF:
-    case ON_OFF_AUTO_AUTO:
-        break;
-    default:
-        g_assert_not_reached();
-    }
-
     filename = qemu_opt_get(opts, "filename");
 
-    use_aio = get_aio_option(opts, flags, &local_err);
-    if (local_err) {
-        error_propagate(errp, local_err);
+    if (!check_aio_option(opts, flags, errp)) {
         ret = -EINVAL;
         goto done;
     }
@@ -1455,12 +1314,12 @@ static int hdev_open(BlockDriverState *bs, QDict *options, int flags,
     }
     s->type = find_device_type(bs, filename);
 
-    raw_parse_flags(flags, use_aio, &access_flags, &overlapped);
+    raw_parse_flags(flags, &access_flags, &overlapped);
 
     create_flags = OPEN_EXISTING;
 
     s->hfile = CreateFile(filename, access_flags,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                          FILE_SHARE_READ, NULL,
                           create_flags, overlapped, NULL);
     if (s->hfile == INVALID_HANDLE_VALUE) {
         int err = GetLastError();
@@ -1473,54 +1332,11 @@ static int hdev_open(BlockDriverState *bs, QDict *options, int flags,
         error_setg_win32(errp, err, "Could not open device");
         goto done;
     }
-
-    s->needs_alignment = (s->type == FTYPE_HARDDISK) || (flags & BDRV_O_NOCACHE);
-    if (s->needs_alignment) {
-        if (s->type == FTYPE_HARDDISK) {
-            ret = hdev_probe_alignment(s->hfile, filename, use_aio,
-                                       &s->probed_req_align,
-                                       &s->probed_mem_align, errp);
-        } else {
-            ret = raw_probe_direct_alignment(s->hfile, filename,
-                                              &s->probed_req_align,
-                                              &s->probed_mem_align, errp);
-        }
-        if (ret < 0) {
-            goto fail_handle;
-        }
-    }
-
-    if (use_aio) {
-        s->aio = win32_aio_init();
-        if (s->aio == NULL) {
-            DWORD err = GetLastError();
-
-            error_setg_win32(errp, err, "Could not initialize AIO");
-            ret = win32_error_to_errno(err);
-            goto fail_handle;
-        }
-
-        ret = win32_aio_attach(s->aio, s->hfile);
-        if (ret < 0) {
-            error_setg_win32(errp, GetLastError(), "Could not enable AIO");
-            goto fail_handle;
-        }
-
-        win32_aio_attach_aio_context(s->aio, bdrv_get_aio_context(bs));
-    }
+    write_out_init(&s->write_out, bs, raw_co_flush_file);
 
 done:
     qemu_opts_del(opts);
     return ret;
-
-fail_handle:
-    CloseHandle(s->hfile);
-    s->hfile = INVALID_HANDLE_VALUE;
-    if (s->aio) {
-        win32_aio_cleanup(s->aio);
-        s->aio = NULL;
-    }
-    goto done;
 }
 
 static BlockDriver bdrv_host_device = {
@@ -1532,18 +1348,12 @@ static BlockDriver bdrv_host_device = {
     .bdrv_probe_device      = hdev_probe_device,
     .bdrv_open              = hdev_open,
     .bdrv_close             = raw_close,
-    .bdrv_refresh_limits    = raw_probe_alignment,
-
-    .bdrv_reopen_prepare    = raw_reopen_prepare,
-    .bdrv_reopen_commit     = raw_reopen_commit,
-    .bdrv_reopen_abort      = raw_reopen_abort,
+    .bdrv_refresh_limits    = hdev_refresh_limits,
 
     .bdrv_co_preadv          = raw_co_preadv,
     .bdrv_co_pwritev         = raw_co_pwritev,
     .bdrv_co_flush_to_disk   = raw_co_flush_to_disk,
-
-    .bdrv_detach_aio_context = raw_detach_aio_context,
-    .bdrv_attach_aio_context = raw_attach_aio_context,
+    .bdrv_co_wait_write_out  = raw_co_wait_write_out,
 
     .bdrv_co_getlength                = raw_co_getlength,
     .bdrv_co_get_allocated_file_size  = raw_co_get_allocated_file_size,

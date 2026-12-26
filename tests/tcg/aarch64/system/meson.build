@@ -75,7 +75,7 @@ tests += {
   'wfxt.c': {
     'cflags': cflags,
     'qemu_args': ['-M', 'virt,virtualization=on,gic-version=2',
-                  '-cpu', 'max', '-smp', '1',
+                  '-cpu', 'max', '-smp', '2',
                   '-semihosting-config', 'enable=on,arg=2',
                   qemu_base_args]
   },
@@ -92,7 +92,12 @@ tests += {
     'cc_feat': 'v8.3',
     'cflags': cflags,
     'qemu_args': ['-M', 'virt', '-cpu', 'max,pauth-qarma5=on', qemu_base_args],
-  }
+  },
+  'pauth-null.c': {
+    'cc_feat': 'v8.3',
+    'cflags': [cflags, '-mgeneral-regs-only'],
+    'qemu_args': ['-M', 'virt', '-cpu', 'max,pauth-null=on', qemu_base_args],
+  },
 }
 
 tests += {

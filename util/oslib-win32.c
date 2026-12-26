@@ -28,8 +28,8 @@
 
 #include "qemu/osdep.h"
 #include <windows.h>
+#include <tlhelp32.h>
 #include "qapi/error.h"
-#include "qemu/atomic.h"
 #include "qemu/main-loop.h"
 #include "trace.h"
 #include "qemu/sockets.h"
@@ -266,89 +266,17 @@ int getpagesize(void)
     return system_info.dwPageSize;
 }
 
-typedef struct PreallocRange {
-    char *area;
-    size_t pages;
-    size_t pagesize;
-} PreallocRange;
-
-static void *prealloc_touch_pages(void *opaque)
-{
-    PreallocRange *r = opaque;
-    size_t i;
-
-    for (i = 0; i < r->pages; i++) {
-        /* Fault the page in writable without overwriting concurrent writes. */
-        qatomic_or((volatile uint8_t *)(r->area + r->pagesize * i), 0);
-    }
-    return NULL;
-}
-
-static void win32_ensure_normal_memory_priority(void)
-{
-    typedef struct {
-        ULONG MemoryPriority;
-    } QEMU_MEMORY_PRIORITY_INFO;
-    typedef BOOL WINAPI SetProcessInformationFn(HANDLE, INT, LPVOID, DWORD);
-    const INT process_memory_priority = 0;
-    const ULONG memory_priority_normal = 5;
-    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-    SetProcessInformationFn *set_info;
-    QEMU_MEMORY_PRIORITY_INFO info = { memory_priority_normal };
-
-    if (!kernel32) {
-        return;
-    }
-    set_info = (SetProcessInformationFn *)(void *)
-        GetProcAddress(kernel32, "SetProcessInformation");
-    if (set_info) {
-        set_info(GetCurrentProcess(), process_memory_priority,
-                 &info, sizeof(info));
-    }
-}
-
-/*
- * Touches each page of the area, as Linux's prealloc does, in up to
- * max_threads threads that each take a contiguous share of the pages, so a
- * large guest RAM is backed in a fraction of one thread's time.
- */
 bool qemu_prealloc_mem(int fd, char *area, size_t sz, int max_threads,
                        ThreadContext *tc, bool async, Error **errp)
 {
+    int i;
     size_t pagesize = qemu_real_host_page_size();
-    size_t pages, per, done = 0;
-    int threads, i;
-    QemuThread *tids;
-    PreallocRange *ranges;
 
-    win32_ensure_normal_memory_priority();
-
-    pages = sz / pagesize + (sz % pagesize != 0);
-    threads = MAX(1, MIN(max_threads, 64));
-    if ((size_t)threads > pages) {
-        threads = MAX(1, (int)pages);
-    }
-    if (threads == 1) {
-        PreallocRange whole = { area, pages, pagesize };
-        prealloc_touch_pages(&whole);
-        return true;
+    sz = (sz + pagesize - 1) & -pagesize;
+    for (i = 0; i < sz / pagesize; i++) {
+        memset(area + pagesize * i, 0, 1);
     }
 
-    tids = g_new0(QemuThread, threads);
-    ranges = g_new0(PreallocRange, threads);
-    per = pages / threads;
-    for (i = 0; i < threads; i++) {
-        size_t n = per + ((size_t)i < pages % threads ? 1 : 0);
-        ranges[i] = (PreallocRange) { area + done * pagesize, n, pagesize };
-        done += n;
-        qemu_thread_create(&tids[i], "touch_pages", prealloc_touch_pages,
-                           &ranges[i], QEMU_THREAD_JOINABLE);
-    }
-    for (i = 0; i < threads; i++) {
-        qemu_thread_join(&tids[i]);
-    }
-    g_free(tids);
-    g_free(ranges);
     return true;
 }
 
@@ -1022,4 +950,45 @@ int qemu_ftruncate64(int fd, int64_t length)
     /* back to old position */
     SetFilePointer(h, li.LowPart, &li.HighPart, FILE_BEGIN);
     return res ? 0 : -1;
+}
+
+int qemu_win32_raise_low_threads(void)
+{
+    THREADENTRY32 entry = { .dwSize = sizeof(entry) };
+    HANDLE threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    int raised = 0;
+    BOOL more;
+
+    if (threads == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    for (more = Thread32First(threads, &entry); more;
+         more = Thread32Next(threads, &entry)) {
+        HANDLE thread;
+        int priority;
+
+        if (entry.th32OwnerProcessID != GetCurrentProcessId()) {
+            continue;
+        }
+        thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION |
+                            THREAD_SET_LIMITED_INFORMATION,
+                            FALSE, entry.th32ThreadID);
+        if (!thread) {
+            continue;
+        }
+        /*
+         * A thread that ended since the snapshot can have left its number to
+         * another process's. THREAD_PRIORITY_ERROR_RETURN is above every
+         * priority.
+         */
+        priority = GetThreadPriority(thread);
+        if (GetProcessIdOfThread(thread) == GetCurrentProcessId() &&
+            priority < THREAD_PRIORITY_NORMAL &&
+            SetThreadPriority(thread, THREAD_PRIORITY_NORMAL)) {
+            raised++;
+        }
+        CloseHandle(thread);
+    }
+    CloseHandle(threads);
+    return raised;
 }

@@ -88,20 +88,27 @@ struct AudioDsound {
  * plays in its place. The write position (hw.pos_emul) is placed
  * DSOUND_RESERVE_US past the write cursor, with silence before it, when the
  * voice starts, and again when the audio written runs out before the write
- * cursor: a guest that hands its audio over in periods, their arrivals spread
- * over some 50 ms about their pace, is played from that reserve without a
- * gap, where its frontend has the voice written as each period comes
+ * cursor, as far past it as the voice's gaps have taught it to keep, where
+ * that is more: a guest that hands its audio over in periods, their arrivals
+ * spread over some 50 ms about their pace, is played from that reserve without
+ * a gap, where its frontend has the voice written as each period comes
  * (virtio-snd does). What the play cursor has passed becomes silence, so a
  * gap plays silence.
  *
  * The reserve is latency, and the host's device keeps its own clock: the
- * voice's trim (dsound-ring.h) plays out what the guest's posts show the
+ * voice's trim (trim.h) plays out what the guest's posts show the
  * reserve need not hold, and matches the device's rate to the guest's,
  * through the mixing engine's resampler (audio_pcm_hw_trim_out), which
  * changes rate with no step in the audio. DirectSound's own frequency is
  * not used: on a Windows 11 host each IDirectSoundBuffer_SetFrequency, of any
  * size, moved the audio by 4 to 19 us some 35 ms later, a click.
  */
+
+/* The frames of the fade after a gap. */
+static size_t dsound_fade_frames(HWVoiceOut *hw)
+{
+    return muldiv64(hw->info.freq, DSOUND_FADE_US, 1000000);
+}
 
 /*
  * While its endpoint is unavailable, a playback voice drops its audio at its
@@ -127,18 +134,15 @@ typedef struct {
     /* The bytes from the play cursor, at play_pos, to the write position. */
     size_t filled;
     DWORD play_pos;
-    /* When play_pos was read, the buffer's length, and stalled time, in ns. */
+    /* When play_pos was read, and the buffer's length, in nanoseconds. */
     int64_t play_ns;
     int64_t buffer_ns;
-    int64_t stall_ns;
-    /* Whether play_pos has advanced since playback started. */
-    bool progressed;
     /* Whether audio was written since the write position was placed. */
     bool primed;
     /* The times the audio written ran out before the write cursor. */
     uint32_t gaps;
-    /* The trim of the voice's rate. */
-    DSoundTrim trim;
+    /* The frames to come of the fade after a gap (dsound_fade_in). */
+    size_t fade_left;
 } DSoundVoiceOut;
 
 typedef struct {
@@ -381,8 +385,7 @@ static HRESULT dsound_start_out(DSoundVoiceOut *ds)
         return hr;
     }
     ds->first_time = true;
-    ds->progressed = false;
-    ds->stall_ns = 0;
+    ds->fade_left = 0;
     ds->filled = ds->hw.size_emul;
     return IDirectSoundBuffer_Play(ds->dsound_buffer, 0, 0, DSBPLAY_LOOPING);
 }
@@ -402,36 +405,33 @@ static HRESULT dsound_resume_out(DSoundVoiceOut *ds, bool *buffer_lost)
     return *buffer_lost ? dsound_restore_out(ds) : hr;
 }
 
-/* Play the voice's soft voices at its trim's offset. */
-static void dsound_trim_apply(HWVoiceOut *hw)
-{
-    DSoundVoiceOut *ds = (DSoundVoiceOut *)hw;
-
-    audio_pcm_hw_trim_out(hw, (int64_t)ds->trim.offset_hz * 1000);
-}
-
 /*
- * Place the write position DSOUND_RESERVE_US past the write cursor @wpos, with
- * silence from the write cursor to it. Where the buffer is too short for that,
- * the write position stops a frame short of the play cursor, so the voice
- * still has room to write.
+ * Place the write position the voice's reserve (dsound_reserve) past the write
+ * cursor @wpos, with silence from the write cursor to it. Where the buffer is
+ * too short for that, the write position stops a frame short of the play
+ * cursor, so the voice still has room to write. After a gap the audio that
+ * comes next fades in; a sound's start is the guest's own, and is left as it
+ * is.
  */
 static HRESULT dsound_place_out(HWVoiceOut *hw, DWORD ppos, DWORD wpos)
 {
     DSoundVoiceOut *ds = (DSoundVoiceOut *)hw;
     size_t bpf = hw->info.bytes_per_frame;
     size_t lead = audio_ring_dist(wpos, ppos, hw->size_emul);
-    size_t reserve = dsound_reserve(hw->info.freq, bpf, hw->size_emul, lead);
+    size_t reserve;
 
     if (ds->primed) {
         ds->gaps++;
-        dsound_trim_gap(&ds->trim);
+        ds->fade_left = dsound_fade_frames(hw);
+        audio_trim_gap(&hw->trim);
     } else {
-        dsound_trim_restart(&ds->trim);
+        audio_trim_restart(&hw->trim);
     }
+    reserve = dsound_reserve(hw->info.freq, bpf, hw->size_emul, lead,
+                             hw->trim.keep_us);
     trace_dsound_place_out(hw, ppos, wpos, ds->filled, reserve, ds->primed,
                            ds->gaps);
-    dsound_trim_apply(hw);
+    audio_pcm_hw_trim_out(hw, (int64_t)hw->trim.offset_hz * 1000);
     hw->pos_emul = (wpos + reserve) % hw->size_emul;
     ds->filled = lead + reserve;
     ds->primed = false;
@@ -445,18 +445,7 @@ static HRESULT dsound_update_out(HWVoiceOut *hw, int64_t now)
     size_t bpf = hw->info.bytes_per_frame;
     size_t played, lead;
     HRESULT hr;
-    DWORD status, ppos, wpos;
-
-    hr = IDirectSoundBuffer_GetStatus(dsb, &status);
-    if (FAILED(hr)) {
-        return hr;
-    }
-    if (status & DSBSTATUS_BUFFERLOST) {
-        return DSERR_BUFFERLOST;
-    }
-    if (!(status & DSBSTATUS_PLAYING)) {
-        return AUDCLNT_E_DEVICE_INVALIDATED;
-    }
+    DWORD ppos, wpos;
 
     hr = IDirectSoundBuffer_GetCurrentPosition(dsb, &ppos, &wpos);
     if (FAILED(hr)) {
@@ -477,23 +466,13 @@ static HRESULT dsound_update_out(HWVoiceOut *hw, int64_t now)
     if (ds->first_time) {
         ds->first_time = false;
         ds->primed = false;
-        ds->stall_ns = 0;
     } else {
-        int64_t since_ns = now - ds->play_ns;
-
-        if (played > 0) {
-            ds->progressed = true;
-        }
-        if (dsound_play_stalled(&ds->stall_ns, played, since_ns,
-                                ds->buffer_ns)) {
-            return AUDCLNT_E_DEVICE_INVALIDATED;
-        }
         hr = dsound_clear_out(ds, ds->play_pos, played, false);
         if (FAILED(hr)) {
             return hr;
         }
         ds->filled = dsound_filled_after(ds->filled, played,
-                                         since_ns, ds->buffer_ns);
+                                         now - ds->play_ns, ds->buffer_ns);
     }
     ds->play_pos = ppos;
     ds->play_ns = now;
@@ -510,23 +489,8 @@ static HRESULT dsound_update_out(HWVoiceOut *hw, int64_t now)
             return hr;
         }
     } else {
-        unsigned head = ds->trim.head;
-
-        dsound_trim_read(&ds->trim, now,
-                         muldiv64((ds->filled - lead) / bpf, 1000000,
-                                  hw->info.freq));
-        /*
-         * A bucket closed: the offset may have changed, and a soft voice
-         * that joined since takes it.
-         */
-        if (ds->trim.head != head) {
-            const DSoundTrimBucket *b = dsound_trim_bucket(&ds->trim, 0);
-
-            trace_dsound_trim(hw, b->least_us, ds->trim.drift_mhz,
-                              ds->trim.keep_us, ds->trim.offset_hz,
-                              ds->trim.buckets);
-            dsound_trim_apply(hw);
-        }
+        audio_pcm_hw_margin_out(hw, muldiv64((ds->filled - lead) / bpf,
+                                             1000000, hw->info.freq));
     }
     trace_dsound_buffer_get_free(hw, ppos, wpos, ds->filled);
 
@@ -593,9 +557,7 @@ static size_t dsound_buffer_get_free(HWVoiceOut *hw)
             }
         }
         if (SUCCEEDED(hr)) {
-            if (ds->progressed) {
-                dsound_recovered_out(ds);
-            }
+            dsound_recovered_out(ds);
             return hw->size_emul - ds->filled;
         }
         dsound_fail_out(ds, hr, now, buffer_lost);
@@ -670,6 +632,13 @@ static size_t dsound_put_buffer_out(HWVoiceOut *hw, void *buf, size_t len)
 
     if (!buf) {
         return dsound_discard_out(ds, len);
+    }
+    if (ds->fade_left && (hw->info.af == AUDIO_FORMAT_F32 ||
+                          hw->info.af == AUDIO_FORMAT_S16)) {
+        ds->fade_left = dsound_fade_in(buf, len / hw->info.bytes_per_frame,
+                                       hw->info.nchannels,
+                                       hw->info.af == AUDIO_FORMAT_F32,
+                                       ds->fade_left, dsound_fade_frames(hw));
     }
     hr = IDirectSoundBuffer_Unlock(ds->dsound_buffer, buf, len, NULL, 0);
     if (FAILED(hr)) {

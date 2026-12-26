@@ -49,33 +49,34 @@ static const uint8_t hid_usage_keys[0x100] = {
     0x3f, 0x40, 0x41, 0x42, 0x43, 0x53, 0x47, 0x5f,
     0x60, 0x61, 0x56, 0x5c, 0x5d, 0x5e, 0x57, 0x59,
     0x5a, 0x5b, 0x62, 0x63, 0x46, 0x6b, 0x64, 0x44,
-    0x45, 0x68, 0x6f, 0x6a, 0x6b, 0x68, 0x69, 0x6a,
-    0xe8, 0xe9, 0x71, 0x72, 0x73, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x85, 0x00, 0x72, 0x00, 0x73,
-    0x88, 0x00, 0x00, 0x87, 0x70, 0x00, 0x00, 0x00,
-    0x00, 0x8a, 0x00, 0x8b, 0x00, 0x89, 0xe7, 0x65,
+    0x45, 0x67, 0x6f, 0x00, 0x8c, 0x68, 0x69, 0x6a,
+    0xe8, 0xe9, 0x00, 0x00, 0x74, 0x7d, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x72, 0x00, 0x73,
+    0x88, 0x91, 0x90, 0x87, 0x70, 0x00, 0x94, 0x93,
+    0x92, 0x8a, 0x00, 0x8b, 0x00, 0x89, 0x85, 0x65,
 
-    0x00, 0x00, 0x00, 0x6c, 0x6e, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x6c, 0x6e, 0x79, 0x00, 0x7a,
+    0x00, 0x00, 0x00, 0x00, 0x77, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x58, 0xe4, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x58, 0xe4, 0x76, 0x00,
     0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x81, 0x00,
     0x80, 0x00, 0x00, 0x00, 0x00, 0x54, 0x00, 0x46,
-    0xe6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x48, 0x4a,
+    0xe6, 0x00, 0x00, 0x00, 0x7b, 0x00, 0x00, 0x00,
+    0x00, 0x7e, 0x00, 0x00, 0x00, 0x48, 0x48, 0x4a,
     0x52, 0x4b, 0x00, 0x50, 0x00, 0x4f, 0x00, 0x4d,
     0x51, 0x4e, 0x49, 0x4c, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0xe3, 0xe7, 0x65, 0x66, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6d,
-    0x00, 0x71, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x75, 0x00, 0x6d,
+    0x7c, 0x71, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
 
 bool hid_has_events(HIDState *hs)
 {
-    return hs->n > 0 || hs->idle_pending;
+    return hs->n > 0 || hs->idle_pending ||
+           (hs->kind == HID_KEYBOARD && hs->kbd.lost);
 }
 
 static void hid_idle_timer(void *opaque)
@@ -161,6 +162,35 @@ static void hid_pointer_event(DeviceState *dev, QemuConsole *src,
 
 }
 
+/*
+ * Whether the tablet's newest event @curr joins @prev, the last one the guest
+ * has not read. Moves and wheel steps join a move or wheel step. A press
+ * takes over an unread move, as it brings its own place, so that it goes with
+ * the guest's next read and not behind a move that a fast mouse always has
+ * waiting; not a wheel step, which would come at the press's place and state.
+ * With a button held the move is a drag, and stays: macOS posts a report's
+ * change of the buttons before its move (measured), so a release that took the
+ * drag over would leave the program without the drag's last place. Nothing
+ * joins a change, which keeps its place and its turn: the unread events are
+ * the changes, in order, and at most one move or wheel step after each.
+ */
+static bool hid_tablet_event_joins(const HIDState *hs,
+                                   const HIDPointerEvent *prev,
+                                   const HIDPointerEvent *curr)
+{
+    /* the event before @prev, unread or the last one read */
+    const HIDPointerEvent *last =
+        &hs->ptr.queue[(hs->head + hs->n - 2) & QUEUE_MASK];
+
+    if (prev->buttons_state != last->buttons_state) {
+        /* a change: only what says nothing new */
+        return curr->buttons_state == prev->buttons_state && !curr->dz &&
+               curr->xdx == prev->xdx && curr->ydy == prev->ydy;
+    }
+    return curr->buttons_state == prev->buttons_state ||
+           (!prev->buttons_state && !prev->dz);
+}
+
 static void hid_pointer_sync(DeviceState *dev)
 {
     HIDState *hs = (HIDState *)dev;
@@ -179,7 +209,9 @@ static void hid_pointer_sync(DeviceState *dev)
     curr = &hs->ptr.queue[(hs->head + hs->n) & QUEUE_MASK];
     next = &hs->ptr.queue[(hs->head + hs->n + 1) & QUEUE_MASK];
 
-    if (hs->n > 0) {
+    if (hs->n > 0 && hs->kind == HID_TABLET) {
+        event_compression = hid_tablet_event_joins(hs, prev, curr);
+    } else if (hs->n > 0) {
         /*
          * No button state change between previous and current event
          * (and previous wasn't seen by the guest yet), so there is
@@ -201,6 +233,7 @@ static void hid_pointer_sync(DeviceState *dev)
         } else {
             prev->xdx = curr->xdx;
             prev->ydy = curr->ydy;
+            prev->buttons_state = curr->buttons_state;
         }
         prev->dz += curr->dz;
         curr->dz = 0;
@@ -221,17 +254,33 @@ static void hid_pointer_sync(DeviceState *dev)
     }
 }
 
+/*
+ * A full queue drops a key, and every key after it until the guest has read
+ * the queue empty, which then gets the keys as they are, from
+ * hid_keyboard_catch_up(): a key let go while the guest reads nothing would
+ * otherwise stay down in it, and repeat, until it was pressed again.
+ */
 static void hid_keyboard_event(DeviceState *dev, QemuConsole *src,
                                QemuInputEvent *evt)
 {
     HIDState *hs = (HIDState *)dev;
     int scancodes[3], i, count;
     int slot;
+    uint8_t usage;
 
     count = qemu_input_linux_to_scancode(evt->key.key, evt->key.down,
                                          scancodes);
-    if (hs->n + count > QUEUE_LENGTH) {
+    /* As hid_keyboard_process_keycode() reads them, 0xe0 or 0xe1 first. */
+    usage = hid_usage_keys[(scancodes[count - 1] & 0x7f) |
+                           (count > 1 ? 0x80 : 0)];
+    if (usage && evt->key.down) {
+        set_bit(usage, hs->kbd.down);
+    } else {
+        clear_bit(usage, hs->kbd.down);
+    }
+    if (hs->kbd.lost || hs->n + count > QUEUE_LENGTH) {
         trace_hid_kbd_queue_full();
+        hs->kbd.lost = true;
         return;
     }
     for (i = 0; i < count; i++) {
@@ -431,6 +480,37 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
     return l;
 }
 
+/*
+ * The guest has read every key queued before one was dropped: what it is told
+ * is down becomes the keys down on the host, in one report.
+ */
+static void hid_keyboard_catch_up(HIDState *hs)
+{
+    HIDKeyboardState *kbd = &hs->kbd;
+    int i = 0;
+    unsigned long usage;
+
+    kbd->lost = false;
+    kbd->modifiers = 0;
+    while (i < kbd->keys) {
+        if (test_bit(kbd->key[i], kbd->down)) {
+            i++;
+        } else {
+            kbd->key[i] = kbd->key[--kbd->keys];
+            kbd->key[kbd->keys] = 0x00;
+        }
+    }
+    for (usage = find_first_bit(kbd->down, 256); usage < 256;
+         usage = find_next_bit(kbd->down, 256, usage + 1)) {
+        if (usage >= 0xe0 && usage <= 0xe7) {
+            kbd->modifiers |= 1 << (usage & 0x07);
+        } else if (kbd->keys < sizeof(kbd->key) &&
+                   !memchr(kbd->key, usage, kbd->keys)) {
+            kbd->key[kbd->keys++] = usage;
+        }
+    }
+}
+
 int hid_keyboard_poll(HIDState *hs, uint8_t *buf, int len)
 {
     hs->idle_pending = false;
@@ -439,7 +519,11 @@ int hid_keyboard_poll(HIDState *hs, uint8_t *buf, int len)
         return 0;
     }
 
-    hid_keyboard_process_keycode(hs);
+    if (!hs->n && hs->kbd.lost) {
+        hid_keyboard_catch_up(hs);
+    } else {
+        hid_keyboard_process_keycode(hs);
+    }
 
     buf[0] = hs->kbd.modifiers & 0xff;
     buf[1] = 0;
@@ -485,6 +569,7 @@ void hid_reset(HIDState *hs)
         memset(hs->kbd.key, 0, sizeof(hs->kbd.key));
         hs->kbd.keys = 0;
         hs->kbd.modifiers = 0;
+        hs->kbd.lost = false;
         break;
     case HID_MOUSE:
     case HID_TABLET:
@@ -548,6 +633,15 @@ static int hid_post_load(void *opaque, int version_id)
     HIDState *s = opaque;
 
     hid_set_next_idle(s);
+
+    if (s->kind == HID_KEYBOARD) {
+        /*
+         * The keys down as the VM was saved were let go where it ran: no key
+         * went down on this host yet.
+         */
+        bitmap_zero(s->kbd.down, 256);
+        s->kbd.lost = true;
+    }
 
     if (s->n == QUEUE_LENGTH && (s->kind == HID_TABLET ||
                                  s->kind == HID_MOUSE)) {

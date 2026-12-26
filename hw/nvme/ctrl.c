@@ -104,7 +104,8 @@
  *   Indicates the maximum data transfer size for a command that transfers data
  *   between host-accessible memory and the controller. The value is specified
  *   as a power of two (2^n) and is in units of the minimum memory page size
- *   (CAP.MPSMIN). The default value is 7 (i.e. 512 KiB).
+ *   (CAP.MPSMIN). The default value is 8 (i.e. 1 MiB), the most that macOS
+ *   sends in a command.
  *
  * - `vsl`
  *   Indicates the maximum data size limit for the Verify command. Like `mdts`,
@@ -196,10 +197,12 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/aio-wait.h"
 #include "qemu/bitops.h"
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/units.h"
 #include "qemu/range.h"
 #include "qapi/error.h"
@@ -326,6 +329,9 @@ static const uint32_t nvme_cse_iocs_zoned_default[256] = {
 
 static void nvme_process_sq(void *opaque);
 static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst);
+static uint64_t nvme_mmio_read(void *opaque, hwaddr addr, unsigned size);
+static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data,
+                            unsigned size);
 static inline uint64_t nvme_get_timestamp(const NvmeCtrl *n);
 
 static uint16_t nvme_sqid(NvmeRequest *req)
@@ -658,6 +664,78 @@ static uint8_t nvme_sq_empty(NvmeSQueue *sq)
     return sq->head == sq->tail;
 }
 
+/*
+ * With MSI-X, two kinds of a guest's writes tell the controller nothing that
+ * it needs at once. The doorbell of an I/O completion queue says how far the
+ * guest has read, which matters only where the queue looks full, as an MSI-X
+ * interrupt does not fall with it; and the interrupt mask registers, which
+ * macOS writes at each interrupt all the same, are not to be used. So these
+ * writes are coalesced where the accelerator can (KVM): the kernel notes the
+ * write and the vCPU goes on without an exit. The noted writes come, in order,
+ * ahead of the next access to these registers that exits, or when they are
+ * asked for: before the commands of an I/O submission queue's doorbell, which
+ * is a region of its own (nvme_sq_doorbell_bh()), where a queue looks full
+ * (nvme_take_noted()), before a reset frees the queues, where MSI-X goes, and
+ * before the device's state is saved. A pin's interrupt is a level, which falls
+ * with the doorbell and the mask, so without MSI-X each write exits. With
+ * shadow doorbells the guest seldom writes the real ones, so each exits too.
+ */
+static void nvme_note_doorbells(NvmeCtrl *n)
+{
+    if (!msix_enabled(PCI_DEVICE(n)) || n->dbbuf_enabled) {
+        return;
+    }
+
+    for (uint32_t cqid = 1; cqid < n->num_queues; cqid++) {
+        if (!n->cq[cqid] || test_bit(cqid, n->noted_cqs)) {
+            continue;
+        }
+
+        if (bitmap_empty(n->noted_cqs, n->num_queues)) {
+            /* INTMS and INTMC, which are next to each other */
+            memory_region_add_coalescing(&n->iomem, NVME_REG_INTMS, 8);
+        }
+        set_bit(cqid, n->noted_cqs);
+        memory_region_add_coalescing(&n->iomem,
+                                     0x1000 + (cqid << 3) + (1 << 2), 4);
+        trace_pci_nvme_note_doorbell(cqid);
+    }
+}
+
+/* Every write exits again, and none is left noted. */
+static void nvme_unnote_doorbells(NvmeCtrl *n)
+{
+    if (bitmap_empty(n->noted_cqs, n->num_queues)) {
+        return;
+    }
+
+    bitmap_zero(n->noted_cqs, n->num_queues);
+    memory_region_clear_coalescing(&n->iomem);
+    /* A write may have been noted while the ranges went. */
+    qemu_flush_coalesced_mmio_buffer();
+    trace_pci_nvme_unnote_doorbells();
+}
+
+/*
+ * A completion queue looked full to nvme_post_cqes(), whose own bottom half
+ * keeps the device's registers from being written, so the noted doorbells are
+ * taken here. Each that makes room schedules its queue's posts. Where a queue
+ * is full still, the guest makes room with a doorbell that has to exit.
+ */
+static void nvme_take_noted(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+
+    qemu_flush_coalesced_mmio_buffer();
+
+    for (uint32_t cqid = 1; cqid < n->num_queues; cqid++) {
+        if (n->cq[cqid] && nvme_cq_full(n->cq[cqid])) {
+            nvme_unnote_doorbells(n);
+            return;
+        }
+    }
+}
+
 static void nvme_irq_check(NvmeCtrl *n)
 {
     PCIDevice *pci = PCI_DEVICE(n);
@@ -875,16 +953,6 @@ static uint16_t nvme_map_addr(NvmeCtrl *n, NvmeSg *sg, hwaddr addr, size_t len)
         return NVME_INVALID_USE_OF_CMB | NVME_DNR;
     }
 
-    /* Merge physically contiguous PRP/SGL entries before checking IOV_MAX. */
-    if (sg->qsg.nsg > 0) {
-        ScatterGatherEntry *last = &sg->qsg.sg[sg->qsg.nsg - 1];
-        if (last->base + last->len == addr && len <= INT32_MAX - last->len) {
-            last->len += len;
-            sg->qsg.size += len;
-            return NVME_SUCCESS;
-        }
-    }
-
     if (sg->qsg.nsg + 1 > IOV_MAX) {
         goto max_mappings_exceeded;
     }
@@ -925,16 +993,9 @@ static uint16_t nvme_map_prp(NvmeCtrl *n, NvmeSg *sg, uint64_t prp1,
     len -= trans_len;
     if (len) {
         if (len > n->page_size) {
-            uint64_t prp_list_stack[512];
-            g_autofree uint64_t *prp_list_heap = NULL;
-            uint64_t *prp_list = prp_list_stack;
+            g_autofree uint64_t *prp_list = g_new(uint64_t, n->max_prp_ents);
             uint32_t nents, prp_trans;
             int i = 0;
-
-            if (unlikely(n->max_prp_ents > ARRAY_SIZE(prp_list_stack))) {
-                prp_list_heap = g_new(uint64_t, n->max_prp_ents);
-                prp_list = prp_list_heap;
-            }
 
             /*
              * The first PRP list entry, pointed to by PRP2 may contain offset.
@@ -1399,11 +1460,17 @@ static uint16_t nvme_tx(NvmeCtrl *n, NvmeSg *sg, void *ptr, uint32_t len,
     if (sg->flags & NVME_SG_DMA) {
         const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
         dma_addr_t residual;
+        MemTxResult res;
 
         if (dir == NVME_TX_DIRECTION_TO_DEVICE) {
-            dma_buf_write(ptr, len, &residual, &sg->qsg, attrs);
+            res = dma_buf_write(ptr, len, &residual, &sg->qsg, attrs);
         } else {
-            dma_buf_read(ptr, len, &residual, &sg->qsg, attrs);
+            res = dma_buf_read(ptr, len, &residual, &sg->qsg, attrs);
+        }
+
+        if (unlikely(res != MEMTX_OK)) {
+            trace_pci_nvme_err_data_transfer(res);
+            return NVME_DATA_TRAS_ERROR;
         }
 
         if (unlikely(residual)) {
@@ -1552,6 +1619,9 @@ static void nvme_post_cqes(void *opaque)
         }
 
         if (nvme_cq_full(cq)) {
+            if (test_bit(cq->cqid, n->noted_cqs)) {
+                qemu_bh_schedule(n->noted_bh);
+            }
             break;
         }
 
@@ -1599,8 +1669,32 @@ static void nvme_post_cqes(void *opaque)
     }
 }
 
+/*
+ * Posts what waits for @cq now rather than in its bottom half, which holds the
+ * device's registers off against a DMA to them, as this does.
+ */
+static void nvme_post_cqes_at_once(NvmeCQueue *cq)
+{
+    MemReentrancyGuard *guard = &DEVICE(cq->ctrl)->mem_reentrancy_guard;
+    bool engaged = guard->engaged_in_io;
+
+    trace_pci_nvme_post_at_once(cq->cqid);
+
+    /* It would find nothing to post and interrupt the guest again. */
+    qemu_bh_cancel(cq->bh);
+
+    guard->engaged_in_io = true;
+    nvme_post_cqes(cq);
+    guard->engaged_in_io = engaged;
+}
+
+static void nvme_unorder_write(NvmeRequest *req);
+
 static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
 {
+    NvmeSQueue *sq = req->sq;
+    bool at_once;
+
     assert(cq->cqid == req->sq->cqid);
     trace_pci_nvme_enqueue_req_completion(nvme_cid(req), cq->cqid,
                                           le32_to_cpu(req->cqe.result),
@@ -1614,10 +1708,28 @@ static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
 
     nvme_sg_unmap(&req->sg);
 
-    QTAILQ_REMOVE(&req->sq->out_req_list, req, entry);
+    QTAILQ_REMOVE(&sq->out_req_list, req, entry);
     QTAILQ_INSERT_TAIL(&cq->req_list, req, entry);
 
-    qemu_bh_schedule(cq->bh);
+    /*
+     * The bottom half lets the answers of commands that end together share one
+     * interrupt. A guest that sends one command at a time has no other on its
+     * queue, and gets the answer without that turn of the main loop. A failed
+     * command's takes the turn: a reset or a deleted queue cancels commands,
+     * whose answers its caller drops or posts.
+     */
+    at_once = sq->sqid && !req->status && QTAILQ_EMPTY(&sq->out_req_list) &&
+              nvme_sq_empty(sq);
+    if (!at_once) {
+        qemu_bh_schedule(cq->bh);
+    }
+
+    nvme_unorder_write(req);
+
+    /* A flush that waited for this write may have posted both answers. */
+    if (at_once && !QTAILQ_EMPTY(&cq->req_list)) {
+        nvme_post_cqes_at_once(cq);
+    }
 }
 
 static void nvme_process_aers(void *opaque)
@@ -2051,10 +2163,19 @@ enum {
 static uint16_t nvme_zrm_open_flags(NvmeCtrl *n, NvmeNamespace *ns,
                                     NvmeZone *zone, int flags)
 {
+    NvmeZoneState state = nvme_get_zone_state(zone);
+
+    bool zrwaa =
+        (flags & NVME_ZRM_ZRWA) && !(zone->d.za & NVME_ZA_ZRWA_VALID);
+
     int act = 0;
     uint16_t status;
 
-    switch (nvme_get_zone_state(zone)) {
+    if (zrwaa && state != NVME_ZONE_STATE_EMPTY) {
+        return NVME_INVALID_ZONE_OP | NVME_DNR;
+    }
+
+    switch (state) {
     case NVME_ZONE_STATE_EMPTY:
         act = 1;
 
@@ -2064,8 +2185,7 @@ static uint16_t nvme_zrm_open_flags(NvmeCtrl *n, NvmeNamespace *ns,
         if (n->params.auto_transition_zones) {
             nvme_zrm_auto_transition_zone(ns);
         }
-        status = nvme_zns_check_resources(ns, act, 1,
-                                          (flags & NVME_ZRM_ZRWA) ? 1 : 0);
+        status = nvme_zns_check_resources(ns, act, 1, zrwaa);
         if (status) {
             return status;
         }
@@ -2093,7 +2213,7 @@ static uint16_t nvme_zrm_open_flags(NvmeCtrl *n, NvmeNamespace *ns,
         /* fallthrough */
 
     case NVME_ZONE_STATE_EXPLICITLY_OPEN:
-        if (flags & NVME_ZRM_ZRWA) {
+        if (zrwaa) {
             ns->zns.numzrwa--;
 
             zone->d.za |= NVME_ZA_ZRWA_VALID;
@@ -2270,7 +2390,7 @@ static void nvme_misc_cb(void *opaque, int ret)
     nvme_enqueue_req_completion(nvme_cq(req), req);
 }
 
-void nvme_rw_complete_cb(void *opaque, int ret)
+static void nvme_rw_done_cb(void *opaque, int ret)
 {
     NvmeRequest *req = opaque;
     NvmeNamespace *ns = req->ns;
@@ -2328,6 +2448,33 @@ void nvme_rw_complete_cb(void *opaque, int ret)
     }
 
     nvme_enqueue_req_completion(nvme_cq(req), req);
+}
+
+/*
+ * A write whose guest set Force Unit Access may complete only once its data
+ * would survive a power loss, or QEMU's death: the drive is flushed first,
+ * which writes an image format's tables too (a qcow2 image keeps the place of
+ * newly written data in memory until then). With the volatile write cache off
+ * the block layer has flushed each write already.
+ */
+static bool nvme_needs_flush(BlockBackend *blk, bool fua)
+{
+    return fua && blk_enable_write_cache(blk);
+}
+
+void nvme_rw_complete_cb(void *opaque, int ret)
+{
+    NvmeRequest *req = opaque;
+    NvmeRwCmd *rw = (NvmeRwCmd *)&req->cmd;
+    BlockBackend *blk = req->ns->blkconf.blk;
+
+    if (!ret && nvme_is_write(req) &&
+        nvme_needs_flush(blk, le16_to_cpu(rw->control) & NVME_RW_FUA)) {
+        req->aiocb = blk_aio_flush(blk, nvme_rw_done_cb, req);
+        return;
+    }
+
+    nvme_rw_done_cb(req, ret);
 }
 
 static void nvme_rw_cb(void *opaque, int ret)
@@ -3337,6 +3484,18 @@ static bool nvme_copy_corresp_pi_format(NvmeNamespace *sns, NvmeNamespace *dns,
     return true;
 }
 
+static void nvme_copy_flush_cb(void *opaque, int ret)
+{
+    NvmeCopyAIOCB *iocb = opaque;
+
+    if (ret < 0 && iocb->ret >= 0) {
+        iocb->ret = ret;
+        iocb->req->status = NVME_WRITE_FAULT;
+    }
+
+    nvme_copy_done(iocb);
+}
+
 static void nvme_do_copy(NvmeCopyAIOCB *iocb)
 {
     NvmeRequest *req = iocb->req;
@@ -3357,6 +3516,12 @@ static void nvme_do_copy(NvmeCopyAIOCB *iocb)
     }
 
     if (iocb->idx == iocb->nr) {
+        if (nvme_needs_flush(dns->blkconf.blk,
+                             copy->control[2] & NVME_COPY_FUA)) {
+            iocb->aiocb = blk_aio_flush(dns->blkconf.blk, nvme_copy_flush_cb,
+                                        iocb);
+            return;
+        }
         goto done;
     }
 
@@ -3392,6 +3557,11 @@ static void nvme_do_copy(NvmeCopyAIOCB *iocb)
         status = NVME_INVALID_FIELD | NVME_DNR;
         goto invalid;
     } else if (snsid != dnsid) {
+        if (sns->lbaf.ds != dns->lbaf.ds) {
+            status = NVME_CMD_INCOMP_NS_OR_FMT | NVME_DNR;
+            goto invalid;
+        }
+
         if (!NVME_ID_NS_DPS_TYPE(sns->id_ns.dps) &&
             !NVME_ID_NS_DPS_TYPE(dns->id_ns.dps)) {
             if (!nvme_copy_matching_ns_format(sns, dns, false)) {
@@ -3656,13 +3826,30 @@ typedef struct NvmeFlushAIOCB {
     NvmeNamespace *ns;
     uint32_t nsid;
     bool broadcast;
+
+    /* The subsystem's writes that came before it (nvme_order_write()) */
+    uint64_t order;
+    /* On its namespace's waiting_flushes */
+    bool waiting;
+    QTAILQ_ENTRY(NvmeFlushAIOCB) entry;
 } NvmeFlushAIOCB;
+
+static void nvme_do_flush(NvmeFlushAIOCB *iocb);
+static void nvme_flush_ns_cb(void *opaque, int ret);
 
 static void nvme_flush_cancel(BlockAIOCB *acb)
 {
     NvmeFlushAIOCB *iocb = container_of(acb, NvmeFlushAIOCB, common);
 
     iocb->ret = -ECANCELED;
+
+    if (iocb->waiting) {
+        QTAILQ_REMOVE(&iocb->ns->waiting_flushes, iocb, entry);
+        iocb->waiting = false;
+        /* It has nothing in flight that would complete it; this frees it. */
+        nvme_do_flush(iocb);
+        return;
+    }
 
     if (iocb->aiocb) {
         blk_aio_cancel_async(iocb->aiocb);
@@ -3675,7 +3862,97 @@ static const AIOCBInfo nvme_flush_aiocb_info = {
     .cancel_async = nvme_flush_cancel,
 };
 
-static void nvme_do_flush(NvmeFlushAIOCB *iocb);
+/*
+ * The specification has a flush cover the writes that completed before it was
+ * sent. macOS counts on more: it sends its flush with the file system's last
+ * writes under way, waits for the flush alone, and then writes the superblock
+ * that names what they wrote. So a flush covers each write that the device
+ * took before it, from any queue: it waits until none of them is left, and
+ * only then flushes the namespace. Later writes neither hold it up nor wait.
+ *
+ * Each write takes the next number of its subsystem as it is taken from its
+ * queue, and a flush notes how many there were by then. All of it runs under
+ * the BQL.
+ */
+static void nvme_order_write(NvmeRequest *req)
+{
+    NvmeNamespace *ns = req->ns;
+
+    /* A held command that runs again has its place already. */
+    if (req->writes_to) {
+        return;
+    }
+
+    switch (req->cmd.opcode) {
+    case NVME_CMD_WRITE:
+    case NVME_CMD_WRITE_ZEROES:
+    case NVME_CMD_DSM:
+    case NVME_CMD_COPY:
+    case NVME_CMD_ZONE_APPEND:
+    case NVME_CMD_ZONE_MGMT_SEND:
+        break;
+    default:
+        return;
+    }
+
+    req->writes_to = ns;
+    req->order = ns->subsys->nr_writes++;
+    QTAILQ_INSERT_TAIL(&ns->writes, req, write_entry);
+}
+
+static bool nvme_flush_must_wait(NvmeFlushAIOCB *iocb)
+{
+    NvmeRequest *oldest = QTAILQ_FIRST(&iocb->ns->writes);
+
+    return oldest && oldest->order < iocb->order;
+}
+
+/*
+ * Takes a write that is over, however it ended, off its namespace's list, and
+ * starts each flush that it was the last to hold up.
+ */
+static void nvme_unorder_write(NvmeRequest *req)
+{
+    NvmeNamespace *ns = req->writes_to;
+    NvmeFlushAIOCB *iocb, *next;
+
+    if (!ns) {
+        return;
+    }
+
+    req->writes_to = NULL;
+    QTAILQ_REMOVE(&ns->writes, req, write_entry);
+
+    QTAILQ_FOREACH_SAFE(iocb, &ns->waiting_flushes, entry, next) {
+        if (!nvme_flush_must_wait(iocb)) {
+            QTAILQ_REMOVE(&ns->waiting_flushes, iocb, entry);
+            iocb->waiting = false;
+            nvme_flush_ns_cb(iocb, 0);
+        }
+    }
+}
+
+/*
+ * The namespace goes away: a write that is left, as one that is held for the
+ * VM's resume, must not come back to its list, and a flush that waits for it
+ * fails, as the namespace it was to flush is gone.
+ */
+void nvme_ns_forget_writes(NvmeNamespace *ns)
+{
+    NvmeFlushAIOCB *iocb;
+    NvmeRequest *req;
+
+    while ((req = QTAILQ_FIRST(&ns->writes))) {
+        QTAILQ_REMOVE(&ns->writes, req, write_entry);
+        req->writes_to = NULL;
+    }
+
+    while ((iocb = QTAILQ_FIRST(&ns->waiting_flushes))) {
+        QTAILQ_REMOVE(&ns->waiting_flushes, iocb, entry);
+        iocb->waiting = false;
+        nvme_flush_ns_cb(iocb, -ECANCELED);
+    }
+}
 
 static void nvme_flush_ns_cb(void *opaque, int ret)
 {
@@ -3695,6 +3972,12 @@ static void nvme_flush_ns_cb(void *opaque, int ret)
     }
 
     if (ns) {
+        if (nvme_flush_must_wait(iocb)) {
+            iocb->waiting = true;
+            QTAILQ_INSERT_TAIL(&ns->waiting_flushes, iocb, entry);
+            return;
+        }
+
         trace_pci_nvme_flush_ns(iocb->nsid);
 
         iocb->ns = NULL;
@@ -3751,6 +4034,8 @@ static uint16_t nvme_flush(NvmeCtrl *n, NvmeRequest *req)
     iocb->ns = NULL;
     iocb->nsid = 0;
     iocb->broadcast = (nsid == NVME_NSID_BROADCAST);
+    iocb->order = n->subsys->nr_writes;
+    iocb->waiting = false;
 
     if (!iocb->broadcast) {
         if (!nvme_nsid_valid(n, nsid)) {
@@ -3867,6 +4152,7 @@ static void nvme_do_write_fdp(NvmeCtrl *n, NvmeRequest *req, uint64_t slba,
         !nvme_parse_pid(ns, pid, &ph, &rg)) {
         ph = 0;
         rg = 0;
+        pid = 0;
     }
 
     ruhid = ns->fdp.phs[ph];
@@ -3898,7 +4184,7 @@ static uint16_t nvme_do_write(NvmeCtrl *n, NvmeRequest *req, bool append,
     uint64_t data_size = nvme_l2b(ns, nlb);
     uint64_t mapped_size = data_size;
     uint64_t data_offset;
-    NvmeZone *zone;
+    NvmeZone *zone = NULL;
     NvmeZonedResult *res = (NvmeZonedResult *)&req->cqe;
     BlockBackend *blk = ns->blkconf.blk;
     uint16_t status;
@@ -3991,10 +4277,6 @@ static uint16_t nvme_do_write(NvmeCtrl *n, NvmeRequest *req, bool append,
         if (status) {
             goto invalid;
         }
-
-        if (!(zone->d.za & NVME_ZA_ZRWA_VALID)) {
-            zone->w_ptr += nlb;
-        }
     } else if (ns->endgrp && ns->endgrp->fdp.enabled) {
         nvme_do_write_fdp(n, req, slba, nlb);
     }
@@ -4002,7 +4284,13 @@ static uint16_t nvme_do_write(NvmeCtrl *n, NvmeRequest *req, bool append,
     data_offset = nvme_l2b(ns, slba);
 
     if (NVME_ID_NS_DPS_TYPE(ns->id_ns.dps)) {
-        return nvme_dif_rw(n, req);
+        status = nvme_dif_rw(n, req);
+
+        if (status != NVME_NO_COMPLETE) {
+            return status;
+        }
+
+        goto out;
     }
 
     if (!wrz) {
@@ -4018,6 +4306,11 @@ static uint16_t nvme_do_write(NvmeCtrl *n, NvmeRequest *req, bool append,
         req->aiocb = blk_aio_pwrite_zeroes(blk, data_offset, data_size,
                                            BDRV_REQ_MAY_UNMAP, nvme_rw_cb,
                                            req);
+    }
+
+out:
+    if (ns->params.zoned && !(zone->d.za & NVME_ZA_ZRWA_VALID)) {
+        zone->w_ptr += nlb;
     }
 
     return NVME_NO_COMPLETE;
@@ -4377,7 +4670,8 @@ static uint16_t nvme_zone_mgmt_send_zrwa_flush(NvmeCtrl *n, NvmeZone *zone,
         return NVME_INVALID_FIELD | NVME_DNR;
     }
 
-    if (elba < wp || elba > wp + ns->zns.zrwas) {
+    if (elba < wp || elba >= wp + ns->zns.zrwas ||
+        elba >= nvme_zone_wr_boundary(zone)) {
         return NVME_ZONE_BOUNDARY_ERROR | NVME_DNR;
     }
 
@@ -4886,6 +5180,7 @@ static uint16_t nvme_io_cmd(NvmeCtrl *n, NvmeRequest *req)
     }
 
     req->ns = ns;
+    nvme_order_write(req);
 
     switch (ns->csi) {
     case NVME_CSI_NVM:
@@ -4910,6 +5205,17 @@ static void nvme_run_held(void *opaque, bool running, RunState state)
 
     if (!running) {
         return;
+    }
+
+    /*
+     * A save cancels the queues' bottom halves (nvme_ctrl_pre_save()), and a VM
+     * that runs on after it has the commands it rang just before the stop still
+     * to be processed, as one that was loaded has.
+     */
+    for (int i = 0; i < n->num_queues; i++) {
+        if (n->sq[i]) {
+            qemu_bh_schedule(n->sq[i]->bh);
+        }
     }
 
     for (int i = 1; i < n->num_queues; i++) {
@@ -4944,15 +5250,17 @@ static void nvme_cq_notifier(EventNotifier *e)
 {
     NvmeCQueue *cq = container_of(e, NvmeCQueue, notifier);
     NvmeCtrl *n = cq->ctrl;
+    bool pending = cq->tail != cq->head;
 
     if (!event_notifier_test_and_clear(e)) {
         return;
     }
 
+    nvme_update_cq_eventidx(cq);
     nvme_update_cq_head(cq);
 
     if (cq->tail == cq->head) {
-        if (cq->irq_enabled) {
+        if (cq->irq_enabled && pending) {
             n->cq_pending--;
         }
 
@@ -4965,7 +5273,7 @@ static void nvme_cq_notifier(EventNotifier *e)
 static int nvme_init_cq_ioeventfd(NvmeCQueue *cq)
 {
     NvmeCtrl *n = cq->ctrl;
-    uint32_t offset = (cq->cqid << 3) + (1 << 2);
+    uint16_t offset = (cq->cqid << 3) + (1 << 2);
     int ret;
 
     ret = event_notifier_init(&cq->notifier, 0);
@@ -4994,7 +5302,7 @@ static void nvme_sq_notifier(EventNotifier *e)
 static int nvme_init_sq_ioeventfd(NvmeSQueue *sq)
 {
     NvmeCtrl *n = sq->ctrl;
-    uint32_t offset = sq->sqid << 3;
+    uint16_t offset = sq->sqid << 3;
     int ret;
 
     ret = event_notifier_init(&sq->notifier, 0);
@@ -5025,14 +5333,172 @@ static void nvme_sq_cancel_inflight(NvmeSQueue *sq, uint16_t status)
             blk_aio_cancel(r->aiocb);
         } else {
             QTAILQ_REMOVE(&sq->out_req_list, r, entry);
+            nvme_unorder_write(r);
         }
+    }
+}
+
+/*
+ * An I/O submission queue's doorbell exits on each command, and the guest's
+ * vCPU has nothing to wait for there: the main loop reads the commands. So the
+ * vCPU does not take the BQL, which the main loop holds while it carries out
+ * the commands before. It leaves the tail in @rung, over one not taken yet, as
+ * the last write to a doorbell is the one that counts, and schedules the bottom
+ * half, which does the rest under the BQL, in this order:
+ *
+ * 1. It takes the tail (nvme_sq_doorbell_take()). The write of @rung releases
+ *    and the exchange acquires, so what the guest wrote before it rang, the
+ *    commands and the memory they name, is there to read.
+ * 2. It takes the writes that KVM noted (nvme_note_doorbells()). Those the
+ *    guest made before it rang were noted before @rung was written, so they
+ *    are among them, and a completion queue has the room the guest gave it.
+ *    The vCPU must not do this: the notes are read under the BQL only.
+ * 3. It processes the queue.
+ *
+ * All else takes the BQL and goes the registers' usual way: a tail beyond the
+ * queue, one for a queue that does not exist, whose answers include an
+ * asynchronous event, and a misaligned write. The region is there only while
+ * its queue is, and not with shadow doorbells, whose tail is in the guest's
+ * memory and whose real doorbell can be an ioeventfd.
+ *
+ * A vCPU may ring while another deletes the queue or resets the controller, and
+ * write @rung or schedule the bottom half after that. So neither belongs to the
+ * queue, and the bottom half looks the queue up: where it is gone, the doorbell
+ * came too late.
+ */
+static bool nvme_sq_doorbell_take(NvmeSQDoorbell *db)
+{
+    NvmeCtrl *n = db->ctrl;
+    uint32_t rung = qatomic_xchg(&db->rung, 0);
+    uint16_t tail = rung & 0xffff;
+    NvmeSQueue *sq = n->sq ? n->sq[db->sqid] : NULL;
+
+    if (!rung || !sq || tail >= sq->size) {
+        return false;
+    }
+
+    trace_pci_nvme_mmio_doorbell_sq(sq->sqid, tail);
+    sq->tail = tail;
+
+    return true;
+}
+
+static void nvme_sq_doorbell_bh(void *opaque)
+{
+    NvmeSQDoorbell *db = opaque;
+    NvmeCtrl *n = db->ctrl;
+    MemReentrancyGuard *guard = &DEVICE(n)->mem_reentrancy_guard;
+    bool engaged = guard->engaged_in_io;
+
+    if (!nvme_sq_doorbell_take(db)) {
+        return;
+    }
+
+    /* These are writes to the device's registers, so before the guard is up. */
+    qemu_flush_coalesced_mmio_buffer();
+
+    guard->engaged_in_io = true;
+    nvme_process_sq(n->sq[db->sqid]);
+    guard->engaged_in_io = engaged;
+}
+
+static uint64_t nvme_sq_doorbell_read(void *opaque, hwaddr addr, unsigned size)
+{
+    NvmeSQDoorbell *db = opaque;
+
+    return nvme_mmio_read(db->ctrl, 0x1000 + (db->sqid << 3) + addr, size);
+}
+
+static void nvme_sq_doorbell_write(void *opaque, hwaddr addr, uint64_t data,
+                                   unsigned size)
+{
+    NvmeSQDoorbell *db = opaque;
+    NvmeCtrl *n = db->ctrl;
+    MemReentrancyGuard *guard = &DEVICE(n)->mem_reentrancy_guard;
+    uint16_t tail = data & 0xffff;
+
+    /* The guard is the BQL's: the device's own DMA to a doorbell comes here. */
+    if (bql_locked() && guard->engaged_in_io) {
+        return;
+    }
+
+    if (likely(!addr && tail < qatomic_read(&db->size))) {
+        qatomic_store_release(&db->rung, tail | NVME_SQ_RUNG);
+        qemu_bh_schedule(db->bh);
+        return;
+    }
+
+    BQL_LOCK_GUARD();
+    qemu_flush_coalesced_mmio_buffer();
+    guard->engaged_in_io = true;
+    nvme_mmio_write(n, 0x1000 + (db->sqid << 3) + addr, data, size);
+    guard->engaged_in_io = false;
+}
+
+static const MemoryRegionOps nvme_sq_doorbell_ops = {
+    .read = nvme_sq_doorbell_read,
+    .write = nvme_sq_doorbell_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = {
+        .min_access_size = 2,
+        .max_access_size = 8,
+    },
+};
+
+/* Before the BAR is registered; each doorbell is on once it has a queue. */
+static void nvme_init_sq_doorbells(NvmeCtrl *n)
+{
+    n->sq_db = g_new0(NvmeSQDoorbell, n->num_queues);
+
+    for (uint32_t sqid = 1; sqid < n->num_queues; sqid++) {
+        NvmeSQDoorbell *db = &n->sq_db[sqid];
+        g_autofree char *name = g_strdup_printf("nvme-sq-doorbell-%u", sqid);
+
+        db->ctrl = n;
+        db->sqid = sqid;
+        db->bh = qemu_bh_new(nvme_sq_doorbell_bh, db);
+        memory_region_init_io(&db->mr, OBJECT(n), &nvme_sq_doorbell_ops, db,
+                              name, 4);
+        memory_region_enable_lockless_io(&db->mr);
+        memory_region_set_enabled(&db->mr, false);
+        memory_region_add_subregion(&n->iomem, 0x1000 + (sqid << 3), &db->mr);
+    }
+}
+
+static void nvme_sq_doorbell_on(NvmeSQueue *sq)
+{
+    NvmeCtrl *n = sq->ctrl;
+    NvmeSQDoorbell *db = &n->sq_db[sq->sqid];
+
+    if (!sq->sqid || n->dbbuf_enabled) {
+        return;
+    }
+
+    qatomic_set(&db->size, sq->size);
+    memory_region_set_enabled(&db->mr, true);
+}
+
+/* A tail rung before this counts: the queue is processed if it is kept. */
+static void nvme_sq_doorbell_off(NvmeSQueue *sq)
+{
+    NvmeSQDoorbell *db = &sq->ctrl->sq_db[sq->sqid];
+
+    if (!sq->sqid || !db->size) {
+        return;
+    }
+
+    qatomic_set(&db->size, 0);
+    memory_region_set_enabled(&db->mr, false);
+    if (nvme_sq_doorbell_take(db)) {
+        qemu_bh_schedule(sq->bh);
     }
 }
 
 static void nvme_free_sq(NvmeSQueue *sq, NvmeCtrl *n)
 {
-    uint32_t offset = sq->sqid << 3;
+    uint16_t offset = sq->sqid << 3;
 
+    nvme_sq_doorbell_off(sq);
     n->sq[sq->sqid] = NULL;
     qemu_bh_delete(sq->bh);
     if (sq->ioeventfd_enabled) {
@@ -5117,6 +5583,7 @@ static void __nvme_init_sq(NvmeSQueue *sq)
     cq = n->cq[cqid];
     QTAILQ_INSERT_TAIL(&(cq->sq_list), sq, entry);
     n->sq[sqid] = sq;
+    nvme_sq_doorbell_on(sq);
 }
 
 static void nvme_init_sq(NvmeSQueue *sq, NvmeCtrl *n, uint64_t dma_addr,
@@ -5765,7 +6232,7 @@ static uint16_t nvme_get_log(NvmeCtrl *n, NvmeRequest *req)
 static void nvme_free_cq(NvmeCQueue *cq, NvmeCtrl *n)
 {
     PCIDevice *pci = PCI_DEVICE(n);
-    uint32_t offset = (cq->cqid << 3) + (1 << 2);
+    uint16_t offset = (cq->cqid << 3) + (1 << 2);
 
     n->cq[cq->cqid] = NULL;
     qemu_bh_delete(cq->bh);
@@ -5834,6 +6301,7 @@ static void __nvme_init_cq(NvmeCQueue *cq)
     n->cq[cqid] = cq;
     cq->bh = qemu_bh_new_guarded(nvme_post_cqes, cq,
                                  &DEVICE(cq->ctrl)->mem_reentrancy_guard);
+    nvme_note_doorbells(n);
 }
 
 static void nvme_init_cq(NvmeCQueue *cq, NvmeCtrl *n, uint64_t dma_addr,
@@ -6789,7 +7257,9 @@ static uint16_t nvme_set_feature_fdp_events(NvmeCtrl *n, NvmeNamespace *ns,
     g_autofree uint8_t *events = NULL;
     NvmeRuHandle *ruh = NULL;
 
-    assert(ns);
+    if (!ns) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
 
     if (!n->subsys || !n->subsys->endgrp.fdp.enabled) {
         return NVME_FDP_DISABLED | NVME_DNR;
@@ -7594,6 +8064,7 @@ static uint16_t nvme_dbbuf_config(NvmeCtrl *n, const NvmeRequest *req)
     n->dbbuf_dbs = dbs_addr;
     n->dbbuf_eis = eis_addr;
     n->dbbuf_enabled = true;
+    nvme_unnote_doorbells(n);
 
     for (i = 0; i < n->num_queues; i++) {
         NvmeSQueue *sq = n->sq[i];
@@ -7607,10 +8078,10 @@ static uint16_t nvme_dbbuf_config(NvmeCtrl *n, const NvmeRequest *req)
              */
             sq->db_addr = dbs_addr + (i << 3);
             sq->ei_addr = eis_addr + (i << 3);
+            nvme_sq_doorbell_off(sq);
             stl_le_pci_dma(pci, sq->db_addr, sq->tail, MEMTXATTRS_UNSPECIFIED);
 
-            if (n->params.ioeventfd && sq->sqid != 0 &&
-                !sq->ioeventfd_enabled) {
+            if (n->params.ioeventfd && sq->sqid != 0) {
                 if (!nvme_init_sq_ioeventfd(sq)) {
                     sq->ioeventfd_enabled = true;
                 }
@@ -7623,8 +8094,7 @@ static uint16_t nvme_dbbuf_config(NvmeCtrl *n, const NvmeRequest *req)
             cq->ei_addr = eis_addr + (i << 3) + (1 << 2);
             stl_le_pci_dma(pci, cq->db_addr, cq->head, MEMTXATTRS_UNSPECIFIED);
 
-            if (n->params.ioeventfd && cq->cqid != 0 &&
-                !cq->ioeventfd_enabled) {
+            if (n->params.ioeventfd && cq->cqid != 0) {
                 if (!nvme_init_cq_ioeventfd(cq)) {
                     cq->ioeventfd_enabled = true;
                 }
@@ -8225,6 +8695,8 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
     NvmeNamespace *ns;
     int i;
 
+    nvme_unnote_doorbells(n);
+
     for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
         ns = nvme_ns(n, i);
         if (!ns) {
@@ -8246,11 +8718,13 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
         }
     }
 
+    memory_region_transaction_begin();
     for (i = 0; i < n->num_queues; i++) {
         if (n->sq[i] != NULL) {
             nvme_free_sq(n->sq[i], n);
         }
     }
+    memory_region_transaction_commit();
     for (i = 0; i < n->num_queues; i++) {
         if (n->cq[i] != NULL) {
             nvme_free_cq(n->cq[i], n);
@@ -8296,6 +8770,10 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
     stl_le_p(&n->bar.intms, 0);
     stl_le_p(&n->bar.intmc, 0);
     stl_le_p(&n->bar.cc, 0);
+
+    n->cq_pending = 0;
+    n->irq_status = 0;
+    nvme_irq_check(n);
 
     n->dbbuf_dbs = 0;
     n->dbbuf_eis = 0;
@@ -8728,6 +9206,7 @@ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
 
         uint16_t new_head = val & 0xffff;
         NvmeCQueue *cq;
+        bool pending;
 
         qid = (addr - (0x1000 + (1 << 2))) >> 3;
         if (unlikely(nvme_check_cqid(n, qid))) {
@@ -8782,17 +9261,20 @@ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
             qemu_bh_schedule(cq->bh);
         }
 
+        pending = cq->tail != cq->head;
         cq->head = new_head;
         if (!qid && n->dbbuf_enabled) {
             stl_le_pci_dma(pci, cq->db_addr, cq->head, MEMTXATTRS_UNSPECIFIED);
         }
 
         if (cq->tail == cq->head) {
-            if (cq->irq_enabled) {
+            if (cq->irq_enabled && pending) {
                 n->cq_pending--;
             }
 
             nvme_irq_deassert(n, cq);
+        } else if (n->dbbuf_enabled) {
+            nvme_update_cq_eventidx(cq);
         }
     } else {
         /* Submission queue doorbell write */
@@ -9098,6 +9580,8 @@ static void nvme_init_state(NvmeCtrl *n)
 
     n->sq = g_new0(NvmeSQueue *, n->num_queues);
     n->cq = g_new0(NvmeCQueue *, n->num_queues);
+    n->noted_cqs = bitmap_new(n->num_queues);
+    n->noted_bh = qemu_bh_new(nvme_take_noted, n);
     n->temperature = NVME_TEMPERATURE;
     n->features.temp_thresh_hi = NVME_TEMPERATURE_WARNING;
     n->starttime_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
@@ -9335,6 +9819,7 @@ static bool nvme_init_pci(NvmeCtrl *n, PCIDevice *pci_dev, Error **errp)
         bar_size = nvme_mbar_size(n->num_queues, 0, NULL, NULL);
         memory_region_init_io(&n->iomem, OBJECT(n), &nvme_mmio_ops, n, "nvme",
                               bar_size);
+        nvme_init_sq_doorbells(n);
         pci_register_bar(pci_dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
                          PCI_BASE_ADDRESS_MEM_TYPE_64, &n->iomem);
         ret = msix_init_exclusive_bar(pci_dev, n->params.msix_qsize, 4, errp);
@@ -9360,6 +9845,7 @@ static bool nvme_init_pci(NvmeCtrl *n, PCIDevice *pci_dev, Error **errp)
         memory_region_init_io(&n->iomem, OBJECT(n), &nvme_mmio_ops, n, "nvme",
                               msix_table_offset);
         memory_region_add_subregion(&n->bar0, 0, &n->iomem);
+        nvme_init_sq_doorbells(n);
 
         pci_register_bar(pci_dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
                          PCI_BASE_ADDRESS_MEM_TYPE_64, &n->bar0);
@@ -9914,8 +10400,11 @@ static void nvme_exit(PCIDevice *pci_dev)
         g_free(n->sec_ctrl_list);
     }
 
+    qemu_bh_delete(n->noted_bh);
+    g_free(n->noted_cqs);
     g_free(n->cq);
-    g_free(n->sq);
+    /* A vCPU may still ring a doorbell, whose bottom half finds no queue. */
+    g_clear_pointer(&n->sq, g_free);
     g_free(n->aer_reqs);
 
     if (n->params.cmb_size_mb) {
@@ -9962,11 +10451,11 @@ static const Property nvme_props[] = {
     DEFINE_PROP_UINT16("msix_qsize", NvmeCtrl, params.msix_qsize, 65),
     DEFINE_PROP_UINT8("aerl", NvmeCtrl, params.aerl, 3),
     DEFINE_PROP_UINT32("aer_max_queued", NvmeCtrl, params.aer_max_queued, 64),
-    DEFINE_PROP_UINT8("mdts", NvmeCtrl, params.mdts, 7),
+    DEFINE_PROP_UINT8("mdts", NvmeCtrl, params.mdts, 8),
     DEFINE_PROP_UINT8("vsl", NvmeCtrl, params.vsl, 7),
     DEFINE_PROP_BOOL("use-intel-id", NvmeCtrl, params.use_intel_id, false),
     DEFINE_PROP_BOOL("legacy-cmb", NvmeCtrl, params.legacy_cmb, false),
-    DEFINE_PROP_BOOL("ioeventfd", NvmeCtrl, params.ioeventfd, true),
+    DEFINE_PROP_BOOL("ioeventfd", NvmeCtrl, params.ioeventfd, false),
     DEFINE_PROP_BOOL("dbcs", NvmeCtrl, params.dbcs, true),
     DEFINE_PROP_UINT8("zoned.zasl", NvmeCtrl, params.zasl, 0),
     DEFINE_PROP_BOOL("zoned.auto_transition", NvmeCtrl,
@@ -10067,6 +10556,11 @@ static void nvme_pci_write_config(PCIDevice *dev, uint32_t address,
         pcie_doe_write_config(&dev->doe_spdm, address, val, len);
     }
     pci_default_write_config(dev, address, val, len);
+    if (msix_enabled(dev)) {
+        nvme_note_doorbells(NVME(dev));
+    } else {
+        nvme_unnote_doorbells(NVME(dev));
+    }
     pcie_cap_flr_write_config(dev, address, val, len);
     nvme_sriov_post_write_config(dev, old_num_vfs);
 }
@@ -10343,6 +10837,11 @@ static bool pre_save_validate_aer_req(NvmeRequest *req, Error **errp)
         return false;
     }
 
+    if (req->writes_to) {
+        error_setg(errp, "req->writes_to != NULL");
+        return false;
+    }
+
     if (req->sg.flags & NVME_SG_ALLOC) {
         error_setg(errp, "unexpected NVME_SG_ALLOC flag in req->sg.flags");
         return false;
@@ -10378,12 +10877,56 @@ static bool pre_save_validate_cq_req(NvmeRequest *req, Error **errp)
         return false;
     }
 
+    if (req->writes_to) {
+        error_setg(errp, "req->writes_to != NULL");
+        return false;
+    }
+
     if (req->sg.flags & NVME_SG_ALLOC) {
         error_setg(errp, "unexpected NVME_SG_ALLOC flag in req->sg.flags");
         return false;
     }
 
     return true;
+}
+
+static bool nvme_ctrl_has_held(NvmeCtrl *n)
+{
+    for (int i = 1; i < n->num_queues; i++) {
+        NvmeRequest *req;
+
+        if (!n->sq[i]) {
+            continue;
+        }
+
+        QTAILQ_FOREACH(req, &n->sq[i]->out_req_list, entry) {
+            if (req->held) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+/* Whether a command that a drive has to finish is under way. */
+static bool nvme_ctrl_is_busy(NvmeCtrl *n)
+{
+    for (int i = 0; i < n->num_queues; i++) {
+        NvmeRequest *req;
+
+        if (!n->sq[i]) {
+            continue;
+        }
+
+        QTAILQ_FOREACH(req, &n->sq[i]->out_req_list, entry) {
+            if (i || req->cmd.opcode != NVME_ADM_CMD_ASYNC_EV_REQ) {
+                return true;
+            }
+        }
+    }
+
+    return false;
 }
 
 static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
@@ -10399,7 +10942,13 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
      */
     assert(bql_locked());
 
-    /* cancel all SQ processing BHs */
+    /* The completion queues' heads, as far as the guest rang them */
+    qemu_flush_coalesced_mmio_buffer();
+
+    /*
+     * Cancel all SQ processing BHs. The vCPUs are stopped, and a tail one rang
+     * may not be taken yet: it is saved, and its commands start after the load.
+     */
     for (i = 0; i < n->num_queues; i++) {
         NvmeSQueue *sq = n->sq[i];
 
@@ -10407,6 +10956,9 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
             continue;
         }
 
+        if (i) {
+            nvme_sq_doorbell_take(&n->sq_db[i]);
+        }
         qemu_bh_cancel(sq->bh);
     }
 
@@ -10421,6 +10973,22 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
 
         trace_pci_nvme_pre_save_ns_drain(n, i);
         nvme_ns_drain(ns);
+    }
+
+    /*
+     * A drain finishes only the requests that the drives have by then. What
+     * follows one of those starts after it: the flush that waited for a write,
+     * or the next range of a trim. A held command, and a flush that waits for
+     * it, finish only once the VM runs again.
+     */
+    AIO_WAIT_WHILE_UNLOCKED(NULL, nvme_ctrl_is_busy(n) &&
+                                  !nvme_ctrl_has_held(n));
+
+    if (nvme_ctrl_has_held(n)) {
+        error_setg(errp, "an NVMe command waits for the VM's resume "
+                   "to run again after its drive's error: resume "
+                   "the VM first");
+        return false;
     }
 
     /*
@@ -10470,12 +11038,6 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
                                                  sq->head, sq->tail, sq->size);
 
         QTAILQ_FOREACH(req, &sq->out_req_list, entry) {
-            if (req->held) {
-                error_setg(errp, "an NVMe command waits for the VM's resume "
-                           "to run again after its drive's error: resume "
-                           "the VM first");
-                return false;
-            }
             assert(req->cmd.opcode == NVME_ADM_CMD_ASYNC_EV_REQ);
         }
     }
@@ -10700,6 +11262,9 @@ static bool nvme_ctrl_post_load(void *opaque, int version_id, Error **errp)
         }
     }
 
+    /* Not in the stream, and at 0 every deallocated range is skipped. */
+    nvme_update_dsm_limits(n, NULL);
+
     /* schedule SQ processing */
     for (i = 0; i < n->num_queues; i++) {
         NvmeSQueue *sq = n->sq[i];
@@ -10807,11 +11372,27 @@ static void nvme_instance_init(Object *obj)
                         nvme_set_smart_warning, NULL, NULL);
 }
 
+/* By now no vCPU is in a doorbell's region, which holds the device. */
+static void nvme_instance_finalize(Object *obj)
+{
+    NvmeCtrl *n = NVME(obj);
+
+    if (!n->sq_db) {
+        return;
+    }
+
+    for (uint32_t sqid = 1; sqid < n->num_queues; sqid++) {
+        qemu_bh_delete(n->sq_db[sqid].bh);
+    }
+    g_free(n->sq_db);
+}
+
 static const TypeInfo nvme_info = {
     .name          = TYPE_NVME,
     .parent        = TYPE_PCI_DEVICE,
     .instance_size = sizeof(NvmeCtrl),
     .instance_init = nvme_instance_init,
+    .instance_finalize = nvme_instance_finalize,
     .class_init    = nvme_class_init,
     .interfaces = (const InterfaceInfo[]) {
         { INTERFACE_PCIE_DEVICE },

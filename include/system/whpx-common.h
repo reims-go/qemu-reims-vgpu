@@ -10,28 +10,13 @@ struct AccelCPUState {
     uint64_t tpr;
     bool interruption_pending;
     bool loadvm_pending;
-    bool emu_cr_valid;
-    uint64_t emu_cr0;
-    uint64_t emu_cr3;
-    uint64_t emu_cr4;
-    struct {
-        uint64_t mmio_fast_write;
-        uint64_t mmio_fast_read;
-        uint64_t mmio_slow;
-        uint64_t pio;
-        uint64_t msr;
-        uint64_t cpuid;
-        uint64_t apic_eoi;
-        uint64_t halt;
-        uint64_t canceled;
-    } stats;
     /* Must be the last field as it may have a tail */
     WHV_RUN_VP_EXIT_CONTEXT exit_ctx;
 };
 
 int whpx_first_vcpu_starting(CPUState *cpu);
 int whpx_last_vcpu_stopping(CPUState *cpu);
-void whpx_memory_init(void);
+void whpx_memory_init(const WHV_CAPABILITY_FEATURES *features);
 struct whpx_breakpoint *whpx_lookup_breakpoint_by_addr(uint64_t address);
 void whpx_flush_cpu_state(CPUState *cpu);
 void whpx_get_reg(CPUState *cpu, WHV_REGISTER_NAME reg, WHV_REGISTER_VALUE* val);

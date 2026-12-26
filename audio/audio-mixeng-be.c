@@ -44,6 +44,58 @@ const struct mixeng_volume nominal_volume = {
 };
 
 /*
+ * The backend of the voices of s that the host's device didn't open for. It
+ * plays to nothing, and records silence, at the rate of each voice: a guest's
+ * device whose sound the host can't play runs on as it would with a card that
+ * has no speaker. With no voice at all its position would stand still, and a
+ * guest that waits for the end of a sound would wait for good.
+ */
+static AudioMixengBackend *audio_get_silent(AudioMixengBackend *s)
+{
+    if (!s->silent) {
+        Audiodev *dev = g_new0(Audiodev, 1);
+        AudiodevPerDirectionOptions *in = g_new0(AudiodevPerDirectionOptions, 1);
+        AudiodevPerDirectionOptions *out = g_new0(AudiodevPerDirectionOptions, 1);
+
+        in->mixing_engine = out->mixing_engine = true;
+        in->voices = out->voices = INT_MAX;
+        dev->id = g_strdup_printf("%s-silent", s->dev->id);
+        dev->driver = AUDIODEV_DRIVER_NONE;
+        dev->timer_period = s->dev->timer_period;
+        dev->u.none.in = in;
+        dev->u.none.out = out;
+        s->silent = AUDIO_MIXENG_BACKEND(audio_be_new(dev, &error_abort));
+    }
+
+    return s->silent;
+}
+
+/*
+ * Say that the voice name has no host sound, or has it again: once each time,
+ * as a guest can open a voice for every sound it plays.
+ */
+static void audio_note_silent(AudioMixengBackend *s, const char *name,
+                              bool out, bool silent)
+{
+    if (!s->silent_names) {
+        s->silent_names = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, NULL);
+    }
+
+    if (silent) {
+        if (g_hash_table_add(s->silent_names, g_strdup(name))) {
+            warn_report("audio: the host's sound device didn't open: the "
+                        "guest's '%s' %s until it does (it is tried again "
+                        "each time the guest opens it)", name,
+                        out ? "plays to nothing" : "records silence");
+        }
+    } else if (g_hash_table_remove(s->silent_names, name)) {
+        info_report("audio: the host's sound device opened: the guest's '%s' "
+                    "%s it again", name, out ? "plays on" : "records from");
+    }
+}
+
+/*
  * Convert audio format to mixeng_clip index. Used by audio_pcm_sw_init_ and
  * audio_mixeng_backend_add_capture()
  */
@@ -442,11 +494,41 @@ void audio_pcm_hw_trim_out(HWVoiceOut *hw, int64_t offset_mhz)
 {
     SWVoiceOut *sw;
 
+    hw->trimmed = true;
+    hw->trim_mhz = offset_mhz;
     QLIST_FOREACH(sw, &hw->sw_head, entries) {
         if (sw->rate) {
             st_rate_set_out_mhz(sw->rate, sw->info.freq,
                                 (int64_t)hw->info.freq * 1000 - offset_mhz);
         }
+    }
+}
+
+void audio_pcm_hw_margin_out(HWVoiceOut *hw, int64_t margin_us)
+{
+    AudioTrim *t = &hw->trim;
+    unsigned head = t->head;
+
+    audio_trim_read(t, qemu_clock_get_ns(QEMU_CLOCK_REALTIME), margin_us);
+    /* A bucket closed: the offset may have changed. */
+    if (t->head != head) {
+        trace_audio_trim_out(hw, t->waits, audio_trim_bucket(t, 0)->least_us,
+                             t->drift_mhz, t->keep_us, t->offset_hz,
+                             t->buckets);
+        if (!t->waits) {
+            audio_pcm_hw_trim_out(hw, (int64_t)t->offset_hz * 1000);
+        }
+    }
+}
+
+void audio_pcm_hw_held_out(HWVoiceOut *hw, size_t held)
+{
+    AudioTrim *t = &hw->trim;
+
+    if (held) {
+        audio_pcm_hw_margin_out(hw, muldiv64(held, 1000000, hw->info.freq));
+    } else if (audio_trim_dry(t, qemu_clock_get_ns(QEMU_CLOCK_REALTIME))) {
+        audio_pcm_hw_trim_out(hw, (int64_t)t->offset_hz * 1000);
     }
 }
 
@@ -571,6 +653,11 @@ static size_t audio_pcm_sw_write(SWVoiceOut *sw, void *buf, size_t buf_len)
 
     return total_in * sw->info.bytes_per_frame;
 }
+
+static void audio_mixeng_backend_set_volume_out(AudioBackend *be, SWVoiceOut *sw,
+                                                Volume *vol);
+static void audio_mixeng_backend_set_volume_in(AudioBackend *be, SWVoiceIn *sw,
+                                               Volume *vol);
 
 #define DAC
 #include "audio_template.h"
@@ -715,8 +802,14 @@ static void audio_mixeng_backend_set_active_out(AudioBackend *be, SWVoiceOut *sw
             AudioMixengBackendClass *k = AUDIO_MIXENG_BACKEND_GET_CLASS(s);
 
             hw->pending_disable = 0;
+            if (sw->empty) {
+                /* The end of the sound before is not the start of this one. */
+                st_rate_forget(sw->rate);
+                sw->resample_buf.pos = 0;
+            }
             if (!hw->enabled) {
                 hw->enabled = true;
+                audio_trim_restart(&hw->trim);
                 if (runstate_is_running()) {
                     if (k->enable_out) {
                         k->enable_out(hw, true);
@@ -991,6 +1084,7 @@ static void audio_run_out(AudioMixengBackend *s)
             trace_audio_out_disable();
             hw->enabled = false;
             hw->pending_disable = false;
+            audio_trim_stop(&hw->trim);
             if (k->enable_out) {
                 k->enable_out(hw, false);
             }
@@ -1008,6 +1102,12 @@ static void audio_run_out(AudioMixengBackend *s)
             continue;
         }
 
+        if (hw_free &&
+            audio_trim_resume(&hw->trim,
+                              qemu_clock_get_ns(QEMU_CLOCK_REALTIME),
+                              hw->gap_most_us)) {
+            trace_audio_trim_gap(hw, hw->trim.gap_us, hw->trim.keep_us);
+        }
         prev_rpos = hw->mix_buf.pos;
         played = audio_pcm_hw_run_out(hw, live);
         replay_audio_out(&played);
@@ -1433,11 +1533,6 @@ static void audio_mixeng_backend_del_capture(
     CaptureVoiceOut *cap,
     void *cb_opaque);
 
-static void audio_mixeng_backend_set_volume_out(AudioBackend *be, SWVoiceOut *sw,
-                                                Volume *vol);
-static void audio_mixeng_backend_set_volume_in(AudioBackend *be, SWVoiceIn *sw,
-                                               Volume *vol);
-
 /* What the timer runs, between its runs: its period stays as it was. */
 static void audio_mixeng_backend_kick(AudioBackend *be)
 {
@@ -1517,6 +1612,12 @@ static void audio_mixeng_backend_finalize(Object *obj)
         k->fini_in(hwi);
         QLIST_REMOVE(hwi, entries);
     }
+
+    if (s->silent) {
+        object_unref(s->silent);
+        s->silent = NULL;
+    }
+    g_clear_pointer(&s->silent_names, g_hash_table_destroy);
 
     if (s->dev) {
         qapi_free_Audiodev(s->dev);
@@ -1678,6 +1779,8 @@ static void audio_mixeng_backend_set_volume_out(AudioBackend *be, SWVoiceOut *sw
         HWVoiceOut *hw = sw->hw;
         AudioMixengBackendClass *k = AUDIO_MIXENG_BACKEND_GET_CLASS(hw->s);
 
+        sw->volume = *vol;
+        sw->has_volume = true;
         sw->vol.mute = vol->mute;
         sw->vol.l = nominal_volume.l * vol->vol[0] / 255;
         sw->vol.r = nominal_volume.r * vol->vol[vol->channels > 1 ? 1 : 0] /
@@ -1696,6 +1799,8 @@ static void audio_mixeng_backend_set_volume_in(AudioBackend *be, SWVoiceIn *sw,
         HWVoiceIn *hw = sw->hw;
         AudioMixengBackendClass *k = AUDIO_MIXENG_BACKEND_GET_CLASS(hw->s);
 
+        sw->volume = *vol;
+        sw->has_volume = true;
         sw->vol.mute = vol->mute;
         sw->vol.l = nominal_volume.l * vol->vol[0] / 255;
         sw->vol.r = nominal_volume.r * vol->vol[vol->channels > 1 ? 1 : 0] /

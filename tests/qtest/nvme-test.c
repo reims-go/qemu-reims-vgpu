@@ -560,15 +560,17 @@ static void test_migrate(void *obj, void *data, QGuestAllocator *alloc)
  * Error actions: the namespace the tests write to (nsid 2) is a blkdebug
  * drive whose first write fails with the errno the test names. The drive
  * takes -drive's default werror=enospc, which virtio-blk and IDE follow.
+ * The error comes once in a QEMU's life, and qos-test keeps one QEMU for
+ * tests with the same command line, so each test names its namespace.
  */
 #define ERR_NSID 2
-#define ERR_DRIVE(err) \
+#define ERR_DRIVE(err, test) \
     "-drive id=drv1,if=none,format=raw,file.driver=blkdebug," \
     "file.image.driver=null-co,file.image.read-zeroes=on," \
     "file.inject-error.0.event=write_aio," \
     "file.inject-error.0.errno=" err "," \
     "file.inject-error.0.once=on " \
-    "-device nvme-ns,drive=drv1,bus=nvme0,nsid=2"
+    "-device nvme-ns,id=" test ",drive=drv1,bus=nvme0,nsid=2"
 
 static void nvme_submit(nvme_sq *sq, uint8_t opcode, uint16_t cid,
                         uint32_t nsid, uint64_t prp1,
@@ -780,6 +782,892 @@ static void nvmetest_eio_reports(void *obj, void *data, QGuestAllocator *alloc)
     qpci_iounmap(ctrl->pdev, ctrl->bar);
 }
 
+/*
+ * Flushes: one covers each write that was sent before it, on any queue, and so
+ * waits for those that are under way. The tests hold a write in its drive,
+ * either in blkdebug (nsid 2) or by a limit of the drive's rate (nsid 1), which
+ * a drain lifts as no guest can.
+ */
+#define FLUSH_NSID 2
+#define FLUSH_DRIVE(test, blkdebug) \
+    "-drive id=drv1,if=none,format=raw,file.driver=blkdebug," \
+    "file.image.driver=null-co,file.image.read-zeroes=on" blkdebug " " \
+    "-device nvme-ns,id=" test ",drive=drv1,bus=nvme0,nsid=2"
+#define FLUSH_FAILED_WRITE(err) \
+    ",file.inject-error.0.event=none,file.inject-error.0.iotype=write," \
+    "file.inject-error.0.errno=" err ",file.inject-error.0.once=on"
+
+#define IO_QUEUES 2
+#define IO_ENTRIES 16
+#define IO_TIMEOUT_US (30 * 1000 * 1000)
+
+typedef struct FlushTest {
+    nvme_ctrl ctrl;
+    QTestState *qts;
+    /* The queue pairs of ids 1 and 2 */
+    nvme_sq sq[IO_QUEUES];
+    nvme_cq cq[IO_QUEUES];
+    uint64_t buf;
+} FlushTest;
+
+/* The command that the next answer on the queue of @sq, with @status, is to */
+static uint16_t io_next_done(nvme_sq *sq, uint16_t status)
+{
+    gint64 start = g_get_monotonic_time();
+    NvmeCqe cqe;
+
+    while (!nvme_cqe_pending(sq->cq)) {
+        g_assert_cmpint(g_get_monotonic_time() - start, <, IO_TIMEOUT_US);
+        g_usleep(1000);
+    }
+    cqe = nvme_handle_cqe(sq);
+    g_assert_cmphex(le16_to_cpu(cqe.status) >> 1, ==, status);
+
+    return le16_to_cpu(cqe.cid);
+}
+
+/* The next answer on the queue of @sq is to the command @cid, with @status */
+static void io_done(nvme_sq *sq, uint16_t cid, uint16_t status)
+{
+    g_assert_cmpint(io_next_done(sq, status), ==, cid);
+}
+
+static void admin(FlushTest *t, uint8_t opcode, uint64_t prp1, uint32_t cdw10,
+                  uint32_t cdw11)
+{
+    nvme_submit(&t->ctrl.admin_sq, opcode, 1, 0, prp1, cdw10, cdw11, 0);
+    io_done(&t->ctrl.admin_sq, 1, NVME_SUCCESS);
+}
+
+/* The guest's driver from the controller's reset on */
+static void flush_test_enable(FlushTest *t)
+{
+    nvme_ctrl *ctrl = &t->ctrl;
+    uint32_t cc = 0;
+
+    test_migrate_setup_nvme_ctrl(ctrl);
+
+    /* I/O queues take the entry sizes CC gives, which an enable sets. */
+    qpci_io_writel(ctrl->pdev, ctrl->bar, NVME_REG_CC, 0);
+    nvme_wait_ready(ctrl, 0);
+    NVME_SET_CC_EN(cc, 1);
+    NVME_SET_CC_IOSQES(cc, 6);
+    NVME_SET_CC_IOCQES(cc, 4);
+    qpci_io_writel(ctrl->pdev, ctrl->bar, NVME_REG_CC, cc);
+    nvme_wait_ready(ctrl, 1);
+
+    for (int i = 0; i < IO_QUEUES; i++) {
+        uint32_t qid = i + 1;
+
+        nvme_init_cq(ctrl, &t->cq[i], 2 * qid + 1, IO_ENTRIES);
+        admin(t, NVME_ADM_CMD_CREATE_CQ, t->cq[i].phys_cqe,
+              (IO_ENTRIES - 1) << 16 | qid, 1);
+        nvme_init_sq(ctrl, &t->sq[i], 2 * qid, IO_ENTRIES, &t->cq[i]);
+        admin(t, NVME_ADM_CMD_CREATE_SQ, t->sq[i].phys_sqe,
+              (IO_ENTRIES - 1) << 16 | qid, qid << 16 | 1);
+    }
+}
+
+static void flush_test_start(FlushTest *t, void *obj, QGuestAllocator *alloc)
+{
+    QNvme *nvme = obj;
+
+    qpci_device_enable(&nvme->dev);
+    t->ctrl.alloc = alloc;
+    t->ctrl.pdev = &nvme->dev;
+    t->ctrl.bar = qpci_iomap(t->ctrl.pdev, 0, NULL);
+    t->qts = nvme->dev.bus->qts;
+    t->buf = guest_alloc(alloc, 4096);
+    qtest_memset(t->qts, t->buf, 0, 4096);
+    flush_test_enable(t);
+}
+
+static void flush_test_end(FlushTest *t)
+{
+    qpci_iounmap(t->ctrl.pdev, t->ctrl.bar);
+}
+
+/* One block, or for a flush the whole namespace */
+static void io_send(FlushTest *t, nvme_sq *sq, uint8_t opcode, uint32_t nsid,
+                    uint16_t cid)
+{
+    nvme_submit(sq, opcode, cid, nsid, t->buf, 0, 0, 0);
+}
+
+static void G_GNUC_PRINTF(2, 3) drv1_do(FlushTest *t, const char *fmt, ...)
+{
+    g_autofree char *cmd = NULL;
+    g_autofree char *out = NULL;
+    va_list ap;
+
+    va_start(ap, fmt);
+    cmd = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    out = qtest_hmp(t->qts, "qemu-io drv1 \"%s\"", cmd);
+    g_assert_cmpstr(out, ==, "");
+}
+
+/* Send a command on @sq whose first @event in blkdebug holds it there */
+static void io_send_held(FlushTest *t, nvme_sq *sq, uint8_t opcode,
+                         uint16_t cid, const char *event, const char *tag)
+{
+    drv1_do(t, "break %s %s", event, tag);
+    io_send(t, sq, opcode, FLUSH_NSID, cid);
+    drv1_do(t, "wait_break %s", tag);
+}
+
+static void let_go(FlushTest *t, const char *tag)
+{
+    drv1_do(t, "resume %s", tag);
+}
+
+/* No answer is there, and none comes in a time that is ample for a flush. */
+static void io_none_done(FlushTest *t)
+{
+    g_usleep(100 * 1000);
+    for (int i = 0; i < IO_QUEUES; i++) {
+        g_assert(!nvme_cqe_pending(&t->cq[i]));
+    }
+}
+
+/*
+ * The flushes on both queues wait for the write before them, and neither for
+ * the write after them, nor does that write wait for them.
+ */
+static void nvmetest_flush_order(void *obj, void *data, QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    io_send_held(&t, &t.sq[0], NVME_CMD_WRITE, 1, "pwritev", "first");
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, FLUSH_NSID, 2);
+    io_send(&t, &t.sq[0], NVME_CMD_FLUSH, FLUSH_NSID, 3);
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, NVME_NSID_BROADCAST, 4);
+    io_none_done(&t);
+    io_send_held(&t, &t.sq[0], NVME_CMD_WRITE, 5, "pwritev", "later");
+
+    /* A read, a write, and a flush of the other namespace go through. */
+    io_send(&t, &t.sq[1], NVME_CMD_READ, FLUSH_NSID, 6);
+    io_done(&t.sq[1], 6, NVME_SUCCESS);
+    io_send(&t, &t.sq[1], NVME_CMD_WRITE, FLUSH_NSID, 7);
+    io_done(&t.sq[1], 7, NVME_SUCCESS);
+    io_send(&t, &t.sq[0], NVME_CMD_FLUSH, 1, 8);
+    io_done(&t.sq[0], 8, NVME_SUCCESS);
+    io_none_done(&t);
+
+    let_go(&t, "first");
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    io_done(&t.sq[0], 3, NVME_SUCCESS);
+    io_done(&t.sq[1], 2, NVME_SUCCESS);
+    io_done(&t.sq[1], 4, NVME_SUCCESS);
+
+    /* The next flush waits for the later write, which is still held. */
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, FLUSH_NSID, 9);
+    io_none_done(&t);
+    let_go(&t, "later");
+    io_done(&t.sq[0], 5, NVME_SUCCESS);
+    io_done(&t.sq[1], 9, NVME_SUCCESS);
+    flush_test_end(&t);
+}
+
+/* A flush waits for a write of zeroes and for a copy too. */
+static void nvmetest_flush_kinds(void *obj, void *data, QGuestAllocator *alloc)
+{
+    NvmeCopySourceRangeFormat0_2 range = { .slba = cpu_to_le64(8) };
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+
+    io_send_held(&t, &t.sq[0], NVME_CMD_WRITE_ZEROES, 1, "pwritev_zero",
+                 "zeroes");
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, FLUSH_NSID, 2);
+    io_none_done(&t);
+    let_go(&t, "zeroes");
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    io_done(&t.sq[1], 2, NVME_SUCCESS);
+
+    qtest_memwrite(t.qts, t.buf, &range, sizeof(range));
+    io_send_held(&t, &t.sq[0], NVME_CMD_COPY, 3, "pwritev", "copy");
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, FLUSH_NSID, 4);
+    io_none_done(&t);
+    let_go(&t, "copy");
+    io_done(&t.sq[0], 3, NVME_SUCCESS);
+    io_done(&t.sq[1], 4, NVME_SUCCESS);
+    flush_test_end(&t);
+}
+
+/* A write that fails holds the flush up no longer than one that does not. */
+static void nvmetest_flush_failed_write(void *obj, void *data,
+                                        QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    io_send_held(&t, &t.sq[0], NVME_CMD_WRITE, 1, "pwritev", "write");
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, FLUSH_NSID, 2);
+    io_none_done(&t);
+    let_go(&t, "write");
+    io_done(&t.sq[0], 1, NVME_WRITE_FAULT);
+    io_done(&t.sq[1], 2, NVME_SUCCESS);
+    flush_test_end(&t);
+}
+
+/* A write finds the host's disk full: the VM stops, with flushes behind it. */
+static void flush_stop_at_write(FlushTest *t)
+{
+    io_send_held(t, &t->sq[1], NVME_CMD_WRITE, 1, "pwritev", "write");
+    io_send(t, &t->sq[0], NVME_CMD_FLUSH, FLUSH_NSID, 2);
+    io_send(t, &t->sq[1], NVME_CMD_FLUSH, FLUSH_NSID, 3);
+    io_none_done(t);
+    let_go(t, "write");
+    qtest_qmp_eventwait(t->qts, "STOP");
+    io_none_done(t);
+}
+
+/* The flushes still wait when the write runs again. */
+static void nvmetest_flush_held_write(void *obj, void *data,
+                                      QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    flush_stop_at_write(&t);
+    drv1_do(&t, "break pwritev again");
+    qtest_qmp_assert_success(t.qts, "{ 'execute': 'cont' }");
+    drv1_do(&t, "wait_break again");
+    io_none_done(&t);
+    let_go(&t, "again");
+    io_done(&t.sq[1], 1, NVME_SUCCESS);
+    io_done(&t.sq[1], 3, NVME_SUCCESS);
+    io_done(&t.sq[0], 2, NVME_SUCCESS);
+    flush_test_end(&t);
+}
+
+/*
+ * A reset drops them all, and tells of none that it is done: a flush may still
+ * have its answer as the reset ends it, but not a good one. The disk works on,
+ * its flushes too.
+ */
+static void nvmetest_flush_held_reset(void *obj, void *data,
+                                      QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+    nvme_cq before[IO_QUEUES];
+
+    flush_test_start(&t, obj, alloc);
+    flush_stop_at_write(&t);
+    memcpy(before, t.cq, sizeof(before));
+    qpci_io_writel(t.ctrl.pdev, t.ctrl.bar, NVME_REG_CC, 0);
+    qtest_qmp_assert_success(t.qts, "{ 'execute': 'cont' }");
+    flush_test_enable(&t);
+
+    io_send(&t, &t.sq[0], NVME_CMD_WRITE, FLUSH_NSID, 4);
+    io_done(&t.sq[0], 4, NVME_SUCCESS);
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, FLUSH_NSID, 5);
+    io_done(&t.sq[1], 5, NVME_SUCCESS);
+    for (int i = 0; i < IO_QUEUES; i++) {
+        NvmeCqe cqe;
+
+        if (nvme_cqe_pending(&before[i])) {
+            qtest_memread(t.qts, PHYS_ADDR_OF(NvmeCqe, before[i].phys_cqe,
+                                              [before[i].head]),
+                          &cqe, sizeof(cqe));
+            g_assert_cmpint(le16_to_cpu(cqe.cid), ==, 2 + i);
+            g_assert_cmphex(le16_to_cpu(cqe.status) >> 1, ==,
+                            NVME_CMD_ABORT_SQ_DEL);
+        }
+    }
+    flush_test_end(&t);
+}
+
+/* Bytes a second that drv0 may write, 0 for no limit */
+static void limit_writes(FlushTest *t, int bps)
+{
+    qtest_qmp_assert_success(t->qts,
+        "{ 'execute': 'block_set_io_throttle', 'arguments': {"
+        " 'device': 'drv0', 'bps': 0, 'bps_rd': 0, 'bps_wr': %d,"
+        " 'iops': 0, 'iops_rd': 0, 'iops_wr': 0 } }", bps);
+}
+
+/* The limit lets one write through, and leaves the next one, @cid, waiting. */
+static void flush_limit_write(FlushTest *t, uint32_t control, uint16_t cid)
+{
+    limit_writes(t, 1);
+    io_send(t, &t->sq[0], NVME_CMD_WRITE, 1, 100);
+    io_done(&t->sq[0], 100, NVME_SUCCESS);
+    nvme_submit(&t->sq[0], NVME_CMD_WRITE, cid, 1, t->buf, 0, 0,
+                control << 16);
+}
+
+/*
+ * A guest that aborts a waiting flush, or deletes its queue, has its answer at
+ * once, and the other flush goes on waiting.
+ */
+static void nvmetest_flush_cancel(void *obj, void *data,
+                                  QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    flush_limit_write(&t, 0, 1);
+    io_send(&t, &t.sq[0], NVME_CMD_FLUSH, 1, 2);
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, 1, 3);
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, 1, 4);
+    io_none_done(&t);
+
+    admin(&t, NVME_ADM_CMD_ABORT, 0, 3 << 16 | 2, 0);
+    io_done(&t.sq[1], 3, NVME_CMD_ABORT_REQ);
+    admin(&t, NVME_ADM_CMD_DELETE_SQ, 0, 2, 0);
+    io_done(&t.sq[1], 4, NVME_CMD_ABORT_SQ_DEL);
+    io_none_done(&t);
+
+    limit_writes(&t, 0);
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    io_done(&t.sq[0], 2, NVME_SUCCESS);
+    flush_test_end(&t);
+}
+
+/* A reset of the controller ends a waiting flush, and the disk works on. */
+static void nvmetest_flush_reset(void *obj, void *data, QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    flush_limit_write(&t, 0, 1);
+    io_send(&t, &t.sq[0], NVME_CMD_FLUSH, 1, 2);
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, 1, 3);
+    io_none_done(&t);
+
+    qpci_io_writel(t.ctrl.pdev, t.ctrl.bar, NVME_REG_CC, 0);
+    nvme_wait_ready(&t.ctrl, 0);
+    limit_writes(&t, 0);
+    flush_test_enable(&t);
+    io_send(&t, &t.sq[0], NVME_CMD_WRITE, 1, 4);
+    io_done(&t.sq[0], 4, NVME_SUCCESS);
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, 1, 5);
+    io_done(&t.sq[1], 5, NVME_SUCCESS);
+    flush_test_end(&t);
+}
+
+/* Saves the VM to a file that nothing reads, and leaves it stopped. */
+static void save_vm(FlushTest *t)
+{
+    g_autofree char *path = g_strdup_printf("%s/nvme-saved-%d", g_get_tmp_dir(),
+                                            getpid());
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    gint64 start = g_get_monotonic_time();
+    bool saved = false;
+
+    qtest_qmp_assert_success(t->qts, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    while (!saved) {
+        QDict *reply = qtest_qmp_assert_success_ref(
+            t->qts, "{ 'execute': 'query-migrate' }");
+        const char *status = qdict_get_try_str(reply, "status");
+
+        g_assert_cmpstr(status, !=, "failed");
+        saved = !g_strcmp0(status, "completed");
+        qobject_unref(reply);
+        g_assert_cmpint(g_get_monotonic_time() - start, <, IO_TIMEOUT_US);
+        g_usleep(1000);
+    }
+    unlink(path);
+}
+
+/*
+ * A VM that is saved has its flush done by then, and the write before it, which
+ * is one with Force Unit Access and so makes a flush of its own in between.
+ */
+static void nvmetest_flush_saved(void *obj, void *data, QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    flush_limit_write(&t, NVME_RW_FUA, 1);
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, 1, 2);
+    io_none_done(&t);
+
+    save_vm(&t);
+    g_assert(nvme_cqe_pending(&t.cq[0]));
+    g_assert(nvme_cqe_pending(&t.cq[1]));
+    flush_test_end(&t);
+}
+
+/* A read on each queue is answered. */
+static void io_both(FlushTest *t, uint16_t cid)
+{
+    for (int i = 0; i < IO_QUEUES; i++) {
+        io_send(t, &t->sq[i], NVME_CMD_READ, 1, cid + i);
+        io_done(&t->sq[i], cid + i, NVME_SUCCESS);
+    }
+}
+
+#ifdef CONFIG_TRACE_LOG
+/*
+ * How the controller takes a guest's doorbells and gives its answers shows in
+ * no register, only in the time it takes, so these tests read QEMU's trace.
+ */
+typedef struct Told {
+    FlushTest *t;
+    char *path;
+} Told;
+
+static void told_start(Told *told, FlushTest *t, const char *events)
+{
+    g_autofree char *file = NULL, *log = NULL, *out = NULL, *out2 = NULL;
+
+    told->t = t;
+    told->path = g_strdup_printf("%s/nvme-told-%d", g_get_tmp_dir(), getpid());
+    unlink(told->path);
+    file = g_strdup_printf("logfile %s", told->path);
+    log = g_strdup_printf("log trace:%s", events);
+    out = qtest_hmp(t->qts, "%s", file);
+    g_assert_cmpstr(out, ==, "");
+    out2 = qtest_hmp(t->qts, "%s", log);
+    g_assert_cmpstr(out2, ==, "");
+}
+
+/* How often the trace has told of @event */
+static int told_of(Told *told, const char *event)
+{
+    g_autofree char *text = NULL;
+    int n = 0;
+
+    g_assert(g_file_get_contents(told->path, &text, NULL, NULL));
+    for (char *at = text; (at = strstr(at, event)); at++) {
+        n++;
+    }
+    return n;
+}
+
+static void told_end(Told *told)
+{
+    g_autofree char *out = qtest_hmp(told->t->qts, "log none");
+
+    unlink(told->path);
+    g_free(told->path);
+}
+
+/*
+ * The completion queues' doorbells are noted, not taken at once, exactly while
+ * MSI-X is on: a pin's interrupt falls with them. A reset ends it too.
+ */
+static void nvmetest_doorbells_noted(void *obj, void *data,
+                                     QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+    Told told;
+
+    flush_test_start(&t, obj, alloc);
+    told_start(&told, &t, "pci_nvme_*note_doorbell*");
+    io_both(&t, 1);
+    g_assert_cmpint(told_of(&told, "pci_nvme_note_doorbell"), ==, 0);
+
+    qpci_msix_enable(t.ctrl.pdev);
+    g_assert_cmpint(told_of(&told, "pci_nvme_note_doorbell"), ==, IO_QUEUES);
+    g_assert_cmpint(told_of(&told, "pci_nvme_unnote_doorbells"), ==, 0);
+    io_both(&t, 3);
+
+    qpci_msix_disable(t.ctrl.pdev);
+    g_assert_cmpint(told_of(&told, "pci_nvme_unnote_doorbells"), ==, 1);
+    io_both(&t, 5);
+
+    qpci_msix_enable(t.ctrl.pdev);
+    g_assert_cmpint(told_of(&told, "pci_nvme_note_doorbell"), ==,
+                    2 * IO_QUEUES);
+    io_both(&t, 7);
+
+    qpci_io_writel(t.ctrl.pdev, t.ctrl.bar, NVME_REG_CC, 0);
+    nvme_wait_ready(&t.ctrl, 0);
+    g_assert_cmpint(told_of(&told, "pci_nvme_unnote_doorbells"), ==, 2);
+
+    /* Queues that are made while MSI-X is on have theirs noted as well. */
+    flush_test_enable(&t);
+    g_assert_cmpint(told_of(&told, "pci_nvme_note_doorbell"), ==,
+                    3 * IO_QUEUES);
+    io_both(&t, 9);
+
+    qpci_msix_disable(t.ctrl.pdev);
+    told_end(&told);
+    flush_test_end(&t);
+}
+
+/*
+ * The answer to the only command on a queue is posted at once. Answers that can
+ * share an interrupt with one still to come, and those to commands that failed,
+ * wait a turn of the main loop, as the admin queue's do.
+ */
+static void nvmetest_answer_at_once(void *obj, void *data,
+                                    QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+    Told told;
+
+    flush_test_start(&t, obj, alloc);
+    told_start(&told, &t, "pci_nvme_post_at_once");
+    io_both(&t, 1);
+    g_assert_cmpint(told_of(&told, "pci_nvme_post_at_once"), ==, IO_QUEUES);
+
+    /* The first command is held in its drive. */
+    io_send_held(&t, &t.sq[0], NVME_CMD_WRITE, 3, "pwritev", "held");
+    io_send(&t, &t.sq[0], NVME_CMD_READ, FLUSH_NSID, 4);
+    io_done(&t.sq[0], 4, NVME_SUCCESS);
+    g_assert_cmpint(told_of(&told, "pci_nvme_post_at_once"), ==, IO_QUEUES);
+    let_go(&t, "held");
+    io_done(&t.sq[0], 3, NVME_SUCCESS);
+    g_assert_cmpint(told_of(&told, "pci_nvme_post_at_once"), ==,
+                    IO_QUEUES + 1);
+
+    /* A write and the flush that waits for it, each on a queue of its own */
+    io_send_held(&t, &t.sq[0], NVME_CMD_WRITE, 5, "pwritev", "held");
+    io_send(&t, &t.sq[1], NVME_CMD_FLUSH, FLUSH_NSID, 6);
+    io_none_done(&t);
+    let_go(&t, "held");
+    io_done(&t.sq[0], 5, NVME_SUCCESS);
+    io_done(&t.sq[1], 6, NVME_SUCCESS);
+    g_assert_cmpint(told_of(&told, "pci_nvme_post_at_once"), ==,
+                    IO_QUEUES + 3);
+
+    /* No namespace has this number. */
+    io_send(&t, &t.sq[0], NVME_CMD_READ, 77, 7);
+    io_done(&t.sq[0], 7, NVME_INVALID_FIELD | NVME_DNR);
+    admin(&t, NVME_ADM_CMD_DELETE_SQ, 0, 2, 0);
+    g_assert_cmpint(told_of(&told, "pci_nvme_post_at_once"), ==,
+                    IO_QUEUES + 3);
+
+    told_end(&told);
+    flush_test_end(&t);
+}
+#endif
+
+/*
+ * An I/O submission queue's doorbell only leaves its tail for the main loop,
+ * and so do two vCPUs that ring at once. These tests make writes that come
+ * together: QEMU takes them in one turn of its main loop.
+ */
+typedef struct Together {
+    FlushTest *t;
+    uint64_t addrs[20];
+    uint32_t values[20];
+    int n;
+} Together;
+
+static void also_write(Together *w, uint64_t reg, uint32_t value)
+{
+    g_assert_cmpint(w->n, <, ARRAY_SIZE(w->addrs));
+    w->addrs[w->n] = w->t->ctrl.bar.addr + reg;
+    w->values[w->n++] = qtest_big_endian(w->t->qts) ? bswap32(value) : value;
+}
+
+static void write_together(Together *w)
+{
+    qtest_writels(w->t->qts, w->addrs, w->values, w->n);
+    w->n = 0;
+}
+
+/* As nvme_submit() for a read of one block, but for the doorbell */
+static void io_put(FlushTest *t, nvme_sq *sq, uint16_t cid)
+{
+    uint64_t sqe = nvme_get_next_sqe(sq, NVME_CMD_READ, cid, t->buf);
+
+    qtest_writel(t->qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, nsid), 1);
+    sq->tail = (sq->tail + 1) % sq->common.size;
+}
+
+static void admin_put(FlushTest *t, uint8_t opcode, uint16_t cid,
+                      uint64_t prp1, uint64_t prp2, uint32_t cdw10)
+{
+    nvme_sq *sq = &t->ctrl.admin_sq;
+    uint64_t sqe = nvme_get_next_sqe(sq, opcode, cid, prp1);
+
+    qtest_writeq(t->qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, dptr.prp2), prp2);
+    qtest_writel(t->qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, cdw10), cdw10);
+    sq->tail = (sq->tail + 1) % sq->common.size;
+}
+
+/* The event @info of a doorbell answers the request @cid. */
+static void doorbell_event(FlushTest *t, uint16_t cid, uint8_t info)
+{
+    gint64 start = g_get_monotonic_time();
+    NvmeCqe cqe;
+
+    while (!nvme_cqe_pending(&t->ctrl.admin_cq)) {
+        g_assert_cmpint(g_get_monotonic_time() - start, <, IO_TIMEOUT_US);
+        g_usleep(1000);
+    }
+    cqe = nvme_handle_cqe(&t->ctrl.admin_sq);
+    g_assert_cmpint(le16_to_cpu(cqe.cid), ==, cid);
+    g_assert_cmphex(le32_to_cpu(cqe.result), ==, NVME_AER_TYPE_ERROR |
+                    info << 8 | NVME_LOG_ERROR_INFO << 16);
+}
+
+static void nvmetest_doorbells_together(void *obj, void *data,
+                                        QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+    Together w = { .t = &t };
+    uint64_t rings[2], shadow;
+    nvme_sq *sq = t.sq;
+    uint16_t cid;
+
+    flush_test_start(&t, obj, alloc);
+    rings[0] = sq[0].common.doorbell;
+    rings[1] = sq[1].common.doorbell;
+
+    /* Of the tails rung on a queue the last counts, highest or not. */
+    for (cid = 1; cid <= 3; cid++) {
+        io_put(&t, &sq[0], cid);
+    }
+    io_put(&t, &sq[1], 4);
+    also_write(&w, rings[0], 1);
+    also_write(&w, rings[0], 3);
+    also_write(&w, rings[1], 1);
+    also_write(&w, rings[0], 2);
+    write_together(&w);
+    io_done(&sq[1], 4, NVME_SUCCESS);
+    /* Commands that are under way together may end in any order. */
+    cid = io_next_done(&sq[0], NVME_SUCCESS);
+    g_assert(cid == 1 || cid == 2);
+    io_done(&sq[0], 3 - cid, NVME_SUCCESS);
+    io_none_done(&t);
+    qpci_io_writel(t.ctrl.pdev, t.ctrl.bar, rings[0], 3);
+    io_done(&sq[0], 3, NVME_SUCCESS);
+
+    /*
+     * A tail beyond the queue is answered with an event and changes nothing:
+     * the one before it counts.
+     */
+    nvme_submit(&t.ctrl.admin_sq, NVME_ADM_CMD_ASYNC_EV_REQ, 5, 0, 0, 0, 0, 0);
+    io_put(&t, &sq[0], 6);
+    also_write(&w, rings[0], sq[0].tail);
+    also_write(&w, rings[0], IO_ENTRIES);
+    write_together(&w);
+    doorbell_event(&t, 5, NVME_AER_INFO_ERR_INVALID_DB_VALUE);
+    io_done(&sq[0], 6, NVME_SUCCESS);
+
+    /* A command and its queue's deletion: both orders are the guest's risk. */
+    io_put(&t, &sq[1], 7);
+    admin_put(&t, NVME_ADM_CMD_DELETE_SQ, 8, 0, 0, 2);
+    also_write(&w, rings[1], sq[1].tail);
+    also_write(&w, t.ctrl.admin_sq.common.doorbell, t.ctrl.admin_sq.tail);
+    write_together(&w);
+    io_done(&t.ctrl.admin_sq, 8, NVME_SUCCESS);
+
+    /* A reset beside doorbells, which it takes the queues from */
+    io_put(&t, &sq[0], 9);
+    also_write(&w, rings[0], sq[0].tail);
+    also_write(&w, NVME_REG_CC, 0);
+    also_write(&w, rings[0], 0);
+    also_write(&w, rings[1], 1);
+    write_together(&w);
+    flush_test_enable(&t);
+    io_both(&t, 10);
+
+    /* The doorbell of a queue that is gone */
+    admin(&t, NVME_ADM_CMD_DELETE_SQ, 0, 2, 0);
+    nvme_submit(&t.ctrl.admin_sq, NVME_ADM_CMD_ASYNC_EV_REQ, 12, 0, 0, 0, 0, 0);
+    also_write(&w, rings[1], 0);
+    write_together(&w);
+    doorbell_event(&t, 12, NVME_AER_INFO_ERR_INVALID_DB_REGISTER);
+
+    /*
+     * Shadow doorbells begin beside a command that was rung on the real one,
+     * whose tail they are then told.
+     */
+    flush_test_enable(&t);
+    shadow = guest_alloc(alloc, 2 * 4096);
+    qtest_memset(t.qts, shadow, 0, 2 * 4096);
+    io_put(&t, &sq[0], 13);
+    admin_put(&t, NVME_ADM_CMD_DBBUF_CONFIG, 14, shadow, shadow + 4096, 0);
+    also_write(&w, rings[0], sq[0].tail);
+    also_write(&w, t.ctrl.admin_sq.common.doorbell, t.ctrl.admin_sq.tail);
+    write_together(&w);
+    io_done(&t.ctrl.admin_sq, 14, NVME_SUCCESS);
+    io_done(&sq[0], 13, NVME_SUCCESS);
+
+    flush_test_enable(&t);
+    io_both(&t, 15);
+    flush_test_end(&t);
+}
+
+/*
+ * Doorbells of any value, on queues that are there and not, among resets,
+ * enables and deletions, in any order: what they make of the commands is the
+ * guest's risk, but after a reset the controller works.
+ */
+static void nvmetest_doorbells_any(void *obj, void *data,
+                                   QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+    Together w = { .t = &t };
+    uint32_t cc = 0;
+
+    NVME_SET_CC_EN(cc, 1);
+    NVME_SET_CC_IOSQES(cc, 6);
+    NVME_SET_CC_IOCQES(cc, 4);
+
+    flush_test_start(&t, obj, alloc);
+    for (int round = 0; round < 60; round++) {
+        nvme_sq *admin_sq = &t.ctrl.admin_sq;
+        int writes = g_test_rand_int_range(2, ARRAY_SIZE(w.addrs) + 1);
+
+        for (int i = 0; i < IO_QUEUES; i++) {
+            for (int cid = 0; cid < g_test_rand_int_range(0, 8); cid++) {
+                io_put(&t, &t.sq[i], cid);
+            }
+        }
+        if (g_test_rand_bit()) {
+            admin_put(&t, NVME_ADM_CMD_DELETE_SQ, 1, 0, 0,
+                      g_test_rand_int_range(1, IO_QUEUES + 2));
+        }
+
+        while (writes--) {
+            nvme_sq *sq = &t.sq[g_test_rand_int_range(0, IO_QUEUES)];
+
+            switch (g_test_rand_int_range(0, 10)) {
+            case 0:
+                also_write(&w, NVME_REG_CC, 0);
+                break;
+            case 1:
+                also_write(&w, NVME_REG_CC, cc);
+                break;
+            case 2:
+                also_write(&w, admin_sq->common.doorbell, admin_sq->tail);
+                break;
+            case 3:
+                also_write(&w, sizeof(NvmeBar) +
+                               g_test_rand_int_range(2, 9) * t.ctrl.db_stride,
+                           g_test_rand_int_range(0, 2 * IO_ENTRIES));
+                break;
+            case 4:
+                also_write(&w, sq->common.doorbell, g_test_rand_int());
+                break;
+            default:
+                also_write(&w, sq->common.doorbell,
+                           g_test_rand_int_range(0, IO_ENTRIES));
+                break;
+            }
+        }
+        write_together(&w);
+
+        flush_test_enable(&t);
+        io_both(&t, 100);
+    }
+    flush_test_end(&t);
+}
+
+/*
+ * A command whose doorbell came just before the VM stopped is answered in the
+ * VM that takes over, if it was not before.
+ */
+static void nvmetest_doorbell_saved(void *obj, void *data,
+                                    QGuestAllocator *alloc)
+{
+    g_autofree char *path = g_strdup_printf("%s/nvme-saved-%d", g_get_tmp_dir(),
+                                            getpid());
+    g_autofree char *uri = g_strdup_printf("unix:%s", path);
+    g_autoptr(GString) cmdline = g_string_new(qos_get_current_command_line());
+    FlushTest t = {};
+    QTestState *to;
+    QNvme *nvme;
+
+    flush_test_start(&t, obj, alloc);
+    g_string_append_printf(cmdline, " -incoming %s", uri);
+    to = qtest_init(cmdline->str);
+    nvme = qos_allocate_objects(to, &t.ctrl.alloc);
+    qpci_migrate_fixup(&nvme->dev, t.ctrl.pdev);
+
+    io_send(&t, &t.sq[0], NVME_CMD_READ, 1, 1);
+    io_send(&t, &t.sq[1], NVME_CMD_READ, 1, 2);
+    qtest_qmp_assert_success(t.qts, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    qtest_qmp_eventwait(t.qts, "STOP");
+    migrate_allocator(alloc, t.ctrl.alloc);
+    qtest_qmp_eventwait(to, "RESUME");
+
+    t.ctrl.pdev = &nvme->dev;
+    t.qts = to;
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    io_done(&t.sq[1], 2, NVME_SUCCESS);
+    io_both(&t, 3);
+
+    flush_test_end(&t);
+    qtest_quit(to);
+    unlink(path);
+}
+
+/* It is answered in the VM that was saved too, once that runs on. */
+static void nvmetest_doorbell_run_on(void *obj, void *data,
+                                     QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    io_send(&t, &t.sq[0], NVME_CMD_READ, 1, 1);
+    io_send(&t, &t.sq[1], NVME_CMD_READ, 1, 2);
+    save_vm(&t);
+    qtest_qmp_assert_success(t.qts, "{ 'execute': 'cont' }");
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    io_done(&t.sq[1], 2, NVME_SUCCESS);
+    flush_test_end(&t);
+}
+
+/* A read or write of @nlb blocks from the first, whose data is in @pages */
+static void io_send_pages(FlushTest *t, nvme_sq *sq, uint8_t opcode,
+                          uint32_t nsid, uint16_t cid, const uint64_t *pages,
+                          int num_pages, uint32_t nlb)
+{
+    uint64_t sqe = nvme_get_next_sqe(sq, opcode, cid, pages[0]);
+    uint64_t list = guest_alloc(t->ctrl.alloc, 4096);
+
+    g_assert_cmpint(num_pages, >, 2);
+    g_assert_cmpint(num_pages, <=, 1 + 4096 / sizeof(uint64_t));
+    for (int i = 1; i < num_pages; i++) {
+        uint64_t entry = cpu_to_le64(pages[i]);
+
+        qtest_memwrite(t->qts, list + (i - 1) * sizeof(entry), &entry,
+                       sizeof(entry));
+    }
+
+    list = cpu_to_le64(list);
+    qtest_memwrite(t->qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, dptr.prp2), &list,
+                   sizeof(list));
+    qtest_writel(t->qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, nsid), nsid);
+    qtest_writel(t->qts, PHYS_ADDR_OF_FIELD(NvmeCmd, sqe, cdw12), nlb - 1);
+    nvme_commit_sqe(sq);
+}
+
+/* A command moves 1 MiB at most, wherever in a page it starts. */
+#define LARGEST_BLOCKS (MiB / 512)
+#define LARGEST_PAGES (MiB / 4096 + 1)
+static void nvmetest_largest_command(void *obj, void *data,
+                                     QGuestAllocator *alloc)
+{
+    const uint8_t opcodes[] = { NVME_CMD_READ, NVME_CMD_WRITE };
+    FlushTest t = {};
+    uint64_t pages[LARGEST_PAGES], buf;
+    uint16_t cid = 1;
+
+    flush_test_start(&t, obj, alloc);
+    buf = guest_alloc(alloc, sizeof(pages) / sizeof(pages[0]) * 4096);
+    for (int i = 0; i < ARRAY_SIZE(pages); i++) {
+        pages[i] = buf + i * 4096;
+    }
+
+    for (int offset = 0; offset < 4096; offset += 4096 - 512) {
+        pages[0] = buf + offset;
+        for (int i = 0; i < ARRAY_SIZE(opcodes); i++) {
+            io_send_pages(&t, t.sq, opcodes[i], 1, cid, pages,
+                          ARRAY_SIZE(pages), LARGEST_BLOCKS);
+            io_done(t.sq, cid++, NVME_SUCCESS);
+            io_send_pages(&t, t.sq, opcodes[i], 1, cid, pages,
+                          ARRAY_SIZE(pages), LARGEST_BLOCKS + 1);
+            io_done(t.sq, cid++, NVME_INVALID_FIELD | NVME_DNR);
+        }
+    }
+    flush_test_end(&t);
+}
+
 static void nvme_register_nodes(void)
 {
     QOSGraphEdgeOptions opts = {
@@ -812,20 +1700,103 @@ static void nvme_register_nodes(void)
     qos_add_test("enospc-pauses", "nvme", nvmetest_enospc_pauses,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=nvme0",
-        .edge.after_cmd_line = ERR_DRIVE("28"),
+        .edge.after_cmd_line = ERR_DRIVE("28", "pauses"),
     });
 
     qos_add_test("enospc-reset", "nvme", nvmetest_enospc_reset,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=nvme0",
-        .edge.after_cmd_line = ERR_DRIVE("28"),
+        .edge.after_cmd_line = ERR_DRIVE("28", "reset"),
     });
 
     qos_add_test("eio-reports", "nvme", nvmetest_eio_reports,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=nvme0",
-        .edge.after_cmd_line = ERR_DRIVE("5"),
+        .edge.after_cmd_line = ERR_DRIVE("5", "reports"),
     });
+
+    qos_add_test("flush-order", "nvme", nvmetest_flush_order,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = FLUSH_DRIVE("flush-order", ""),
+    });
+
+    qos_add_test("flush-kinds", "nvme", nvmetest_flush_kinds,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = FLUSH_DRIVE("flush-kinds", ""),
+    });
+
+    qos_add_test("flush-failed-write", "nvme", nvmetest_flush_failed_write,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = FLUSH_DRIVE("flush-failed-write", FLUSH_FAILED_WRITE("5")),
+    });
+
+    qos_add_test("flush-held-write", "nvme", nvmetest_flush_held_write,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = FLUSH_DRIVE("flush-held-write", FLUSH_FAILED_WRITE("28")),
+    });
+
+    qos_add_test("flush-held-reset", "nvme", nvmetest_flush_held_reset,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = FLUSH_DRIVE("flush-held-reset", FLUSH_FAILED_WRITE("28")),
+    });
+
+    qos_add_test("flush-cancel", "nvme", nvmetest_flush_cancel,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=flush-cancel",
+    });
+
+    qos_add_test("flush-reset", "nvme", nvmetest_flush_reset,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=flush-reset",
+    });
+
+    qos_add_test("flush-saved", "nvme", nvmetest_flush_saved,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=flush-saved",
+    });
+
+    qos_add_test("largest-command", "nvme", nvmetest_largest_command,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=largest-command",
+    });
+
+    qos_add_test("doorbells-together", "nvme", nvmetest_doorbells_together,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=doorbells-together",
+    });
+
+    qos_add_test("doorbells-any", "nvme", nvmetest_doorbells_any,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=doorbells-any",
+    });
+
+    qos_add_test("doorbell-run-on", "nvme", nvmetest_doorbell_run_on,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=doorbell-run-on",
+    });
+
+    qos_add_test("doorbell-saved", "nvme", nvmetest_doorbell_saved,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=doorbell-saved",
+    });
+
+#ifdef CONFIG_TRACE_LOG
+    qos_add_test("doorbells-noted", "nvme", nvmetest_doorbells_noted,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=doorbells-noted",
+    });
+
+    qos_add_test("answer-at-once", "nvme", nvmetest_answer_at_once,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = FLUSH_DRIVE("answer-at-once", ""),
+    });
+#endif
 }
 
 libqos_init(nvme_register_nodes);

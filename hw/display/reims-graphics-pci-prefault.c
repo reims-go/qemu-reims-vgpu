@@ -1,12 +1,12 @@
 /*
- * QEMU reims-graphics device: the pool's pre-fault
+ * QEMU reims-graphics device: the pre-fault of the pool and the guest's RAM
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * reims-graphics-pci-prefault.h says what it does. One thread a VM, for
  * every device of the VM's: the populate's calls run on the thread, and
  * the queue, under its lock, holds the pieces not yet started, sorted by
- * address.
+ * address. The guest's RAM waits beside the queue, behind every piece.
  */
 
 #include "qemu/osdep.h"
@@ -18,6 +18,7 @@
 #include "system/kvm.h"
 #include "system/whpx.h"
 #include "reims-graphics-pci-prefault.h"
+#include "reims-ram-prefault.h"
 #ifdef CONFIG_LINUX
 #include "reims-graphics-pci-kvm.h"
 #endif
@@ -51,6 +52,10 @@ struct ReimsGraphicsPrefault {
     /* lock: the totals */
     uint64_t regions, bytes, slices, cuts, kicks, errors, stopped, dropped;
     int64_t cpu_ns;
+    ReimsRamPrefault ram; /* lock: the guest's RAM, */
+    uint64_t ram_bytes;   /* lock: what was taken of it, each map's, */
+    int64_t ram_ns;       /* lock: the time that took in calls, */
+    int64_t ram_t0;       /* lock: and when the first range was mapped */
 };
 
 static bool reims_graphics_prefault_overlap(hwaddr a, uint64_t a_size,
@@ -149,6 +154,68 @@ static void reims_graphics_prefault_region(ReimsGraphicsPrefault *pf,
 }
 
 /*
+ * What of the guest's RAM was taken by now, and why the thread stops there:
+ * at an end, and each time all that is mapped is done.
+ */
+static void reims_graphics_prefault_ram_says(ReimsGraphicsPrefault *pf,
+                                             const char *why)
+{
+    trace_reims_graphics_prefault_ram(pf->ram_bytes,
+                                      reims_ram_prefault_mapped(&pf->ram),
+                                      pf->ram.maps, pf->ram.refusals,
+                                      get_clock() - pf->ram_t0, pf->ram_ns,
+                                      why);
+}
+
+/*
+ * One slice of the guest's RAM, with nothing queued as it starts: the thread
+ * looks at the queue again before the next. The host's memory is asked for
+ * first, and a host without it to spare leaves the rest to the guest's first
+ * touch. A call that fails leaves its range until it is mapped again: one
+ * can fail as the range goes from under it, whose next map has it taken
+ * anew.
+ */
+static void reims_graphics_prefault_ram_slice(ReimsGraphicsPrefault *pf)
+{
+    bool spared = pf->ops->ram_spared(), cut = false, some = false;
+    ReimsRamPrefaultSlice slice = { 0 }, after;
+    int64_t t0, done;
+
+    WITH_QEMU_LOCK_GUARD(&pf->lock) {
+        some = reims_ram_prefault_next(&pf->ram, &slice);
+        if (some && !spared) {
+            reims_graphics_prefault_ram_says(pf, "the host's memory is low");
+            reims_ram_prefault_end(&pf->ram);
+            some = false;
+        }
+    }
+    if (!some) {
+        return;
+    }
+    t0 = get_clock();
+    done = pf->ops->populate(slice.gpa, slice.size, &cut);
+    WITH_QEMU_LOCK_GUARD(&pf->lock) {
+        pf->ram_ns += get_clock() - t0;
+        if (done > 0) {
+            pf->ram_bytes += done;
+            slice.size = done;
+            reims_ram_prefault_took(&pf->ram, &slice);
+        } else if (reims_ram_prefault_refused(&pf->ram, &slice) &&
+                   pf->ram.ended) {
+            warn_report("reims-graphics-pci: the hypervisor refused %u times "
+                        "to have the guest's RAM ready ahead of its first "
+                        "touch, last at 0x%" PRIx64 " (error %d): the guest "
+                        "starts slower", pf->ram.refusals, slice.gpa,
+                        (int)-done);
+        }
+        /* A quit's stop has said its own. */
+        if (pf->ram.count && !reims_ram_prefault_next(&pf->ram, &after)) {
+            reims_graphics_prefault_ram_says(pf, "all that is mapped is done");
+        }
+    }
+}
+
+/*
  * The populate on WHPX: one partition call a slice, which needs no vCPU.
  * Measured 11-18 on the Windows mini (UHD 630, Windows 10.0.26300), with
  * a 64 MiB map and unmap of another range looped beside a 548 MiB populate:
@@ -175,16 +242,32 @@ static int64_t reims_graphics_whpx_prefault_populate(hwaddr gpa,
     return ret < 0 ? ret : size;
 }
 
+/* A host that does not answer has no memory to spare. */
+static bool reims_graphics_whpx_prefault_ram_spared(void)
+{
+#ifdef _WIN32
+    MEMORYSTATUSEX host = { .dwLength = sizeof(host) };
+
+    return GlobalMemoryStatusEx(&host) &&
+           reims_ram_prefault_spares(host.ullTotalPhys, host.ullAvailPhys);
+#else
+    return false;
+#endif
+}
+
 static const ReimsGraphicsPrefaultOps reims_graphics_whpx_prefault = {
     .start = reims_graphics_whpx_prefault_start,
     .populate = reims_graphics_whpx_prefault_populate,
+    .ram_spared = reims_graphics_whpx_prefault_ram_spared,
 };
 
 static void *reims_graphics_prefault_thread(void *opaque)
 {
     ReimsGraphicsPrefault *pf = opaque;
     ReimsGraphicsPrefaultRange r;
+    ReimsRamPrefaultSlice slice;
     Error *err = NULL;
+    bool piece = false;
 
     pf->ok = pf->ops->start(&err);
     if (!pf->ok) {
@@ -196,15 +279,23 @@ static void *reims_graphics_prefault_thread(void *opaque)
     }
     for (;;) {
         WITH_QEMU_LOCK_GUARD(&pf->lock) {
-            while (pf->queue->len == 0) {
+            while (pf->queue->len == 0 &&
+                   !reims_ram_prefault_next(&pf->ram, &slice)) {
                 qemu_cond_wait(&pf->cond, &pf->lock);
             }
-            r = g_array_index(pf->queue, ReimsGraphicsPrefaultRange, 0);
-            g_array_remove_index(pf->queue, 0);
-            pf->busy = true;
-            pf->cur_gpa = r.gpa;
-            pf->cur_size = r.size;
-            pf->cur_stopped = false;
+            piece = pf->queue->len > 0;
+            if (piece) {
+                r = g_array_index(pf->queue, ReimsGraphicsPrefaultRange, 0);
+                g_array_remove_index(pf->queue, 0);
+                pf->busy = true;
+                pf->cur_gpa = r.gpa;
+                pf->cur_size = r.size;
+                pf->cur_stopped = false;
+            }
+        }
+        if (!piece) {
+            reims_graphics_prefault_ram_slice(pf);
+            continue;
         }
         reims_graphics_prefault_region(pf, &r);
         WITH_QEMU_LOCK_GUARD(&pf->lock) {
@@ -278,6 +369,43 @@ void reims_graphics_prefault_add(ReimsGraphicsPrefault *pf, hwaddr gpa,
         }
         g_array_insert_val(pf->queue, i, r);
         qemu_cond_broadcast(&pf->cond);
+    }
+}
+
+bool reims_graphics_prefault_takes_ram(ReimsGraphicsPrefault *pf)
+{
+    return pf->ops->ram_spared != NULL;
+}
+
+void reims_graphics_prefault_map_ram(ReimsGraphicsPrefault *pf, hwaddr gpa,
+                                     uint64_t size)
+{
+    WITH_QEMU_LOCK_GUARD(&pf->lock) {
+        if (!pf->ram.maps) {
+            pf->ram_t0 = get_clock();
+        }
+        reims_ram_prefault_map(&pf->ram, gpa, size);
+        qemu_cond_broadcast(&pf->cond);
+    }
+}
+
+void reims_graphics_prefault_unmap_ram(ReimsGraphicsPrefault *pf, hwaddr gpa,
+                                       uint64_t size)
+{
+    WITH_QEMU_LOCK_GUARD(&pf->lock) {
+        reims_ram_prefault_unmap(&pf->ram, gpa, size);
+    }
+}
+
+void reims_graphics_prefault_stop_ram(ReimsGraphicsPrefault *pf)
+{
+    ReimsRamPrefaultSlice slice;
+
+    WITH_QEMU_LOCK_GUARD(&pf->lock) {
+        if (reims_ram_prefault_next(&pf->ram, &slice)) {
+            reims_graphics_prefault_ram_says(pf, "the quit");
+        }
+        reims_ram_prefault_end(&pf->ram);
     }
 }
 

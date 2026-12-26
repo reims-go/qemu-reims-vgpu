@@ -37,7 +37,6 @@
 #include "qemu/error-report.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
-#include "migration/vmstate.h"
 #include "qom/object.h"
 #include "hw/acpi/acpi_aml_interface.h"
 
@@ -109,7 +108,7 @@ struct AppleSMCState {
     uint8_t status;
     uint8_t status_1e;
     uint8_t last_ret;
-    uint8_t key[4];
+    char key[4];
     uint8_t read_pos;
     uint8_t data_len;
     uint8_t data_pos;
@@ -408,30 +407,11 @@ static void build_applesmc_aml(AcpiDevAmlIf *adev, Aml *scope)
     aml_append(scope, dev);
 }
 
-static const VMStateDescription vmstate_applesmc = {
-    .name = "applesmc",
-    .version_id = 1,
-    .minimum_version_id = 1,
-    .fields = (const VMStateField[]) {
-        VMSTATE_UINT8(cmd, AppleSMCState),
-        VMSTATE_UINT8(status, AppleSMCState),
-        VMSTATE_UINT8(status_1e, AppleSMCState),
-        VMSTATE_UINT8(last_ret, AppleSMCState),
-        VMSTATE_UINT8_ARRAY(key, AppleSMCState, 4),
-        VMSTATE_UINT8(read_pos, AppleSMCState),
-        VMSTATE_UINT8(data_len, AppleSMCState),
-        VMSTATE_UINT8(data_pos, AppleSMCState),
-        VMSTATE_UINT8_ARRAY(data, AppleSMCState, 255),
-        VMSTATE_END_OF_LIST()
-    }
-};
-
 static void qdev_applesmc_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     AcpiDevAmlIfClass *adevc = ACPI_DEV_AML_IF_CLASS(klass);
 
-    dc->vmsd = &vmstate_applesmc;
     dc->realize = applesmc_isa_realize;
     dc->unrealize = applesmc_unrealize;
     device_class_set_legacy_reset(dc, qdev_applesmc_isa_reset);

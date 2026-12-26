@@ -27,7 +27,7 @@
  *    the kext. A write goes to the library on the vCPU
  *    (rvg_graphics_device_doorbell_write), which wakes only a ring of the
  *    page's process and drops the rest; a read answers 0. A plain write of a
- *    queue's ring the library routes on a page (route_doorbell_page) is taken
+ *    queue's ring the library routes on a page (route_doorbell) is taken
  *    by an ioeventfd at the page's doorbell, as on DOORBELL.
  *  - BAR 2: the library's region, 64-bit and prefetchable, memory of QEMU's
  *    process (on Linux a shared mapping of a memfd of the library's, on macOS
@@ -56,16 +56,18 @@
  *    ours into the library waits for. An interrupt is raised by a write of
  *    the vector's irqfd, where the accelerator injects MSI-X through one
  *    (KVM's in-kernel irqchip) and MSI-X is enabled; by a request to the
- *    hypervisor's APIC on the raising thread, where the accelerator has no
- *    irqfds but its APIC is the hypervisor's (WHPX's kernel-irqchip) and the
- *    enabled vector is unmasked; and by a BH otherwise. Neither the irqfd's
- *    write nor the request waits for the BQL or the main loop, and the lock
- *    the request takes is held for nothing that waits. The BH runs in the
- *    main loop, so a long turn of the main loop holds the interrupt back,
- *    and the guest takes no completion meanwhile. route_doorbell applies
- *    its change under the BQL before it returns, and the BQL's holders wait
- *    for none of the library's threads: the release at QEMU's quit runs
- *    with it let go.
+ *    hypervisor's APIC or GIC on the raising thread, where the accelerator
+ *    has no irqfds but its interrupt controller is the hypervisor's (WHPX's
+ *    and HVF's kernel-irqchip) and the enabled vector is unmasked; and by a
+ *    BH otherwise. Neither the irqfd's write nor the request waits for the
+ *    BQL or the main loop, and the lock the request takes is held for nothing
+ *    that waits. The BH runs in the main loop, so a long turn of the main
+ *    loop holds the interrupt back, and the guest takes no completion
+ *    meanwhile. route_doorbell applies its change under the BQL before it
+ *    returns. The BQL's holders wait for a library thread inside it in the
+ *    device's quiesce and its save alone, for 5 s at most, which are then
+ *    refused (docs/api.md section 5); the release at QEMU's quit runs with
+ *    the BQL let go.
  *
  * The device has the displays property's count of displays, 1 to
  * RVG_GRAPHICS_DISPLAYS_MAX (1 by default), display i head i of QEMU's UI,
@@ -85,10 +87,12 @@
  * as its mode, or its shape's opening size, at 60 Hz (the config's headless
  * mode, or with several sizes each display's own).
  * A window's input reaches the guest through its display's console. A
- * console shows what its display shows, read back from the library on a
- * thread of the device's pool at each of its updates
- * (rvg_graphics_device_read_display_at): QEMU's own displays and its
- * screendump of the console's head read it there. A
+ * console shows what its display shows: at each of its updates a thread of
+ * the device's pool asks the library for the display's frame
+ * (rvg_graphics_device_display_frame_at), memory of the library's the GPU
+ * copied it into, and the console's surface is that memory ("The consoles",
+ * below). QEMU's own displays and its screendump of the console's head read
+ * it there. A
  * read waits for its draw on the GPU; one still waiting 3 s after it started
  * is late, and a screendump is answered then with what the console shows, so
  * that the QMP monitors, which wait for the screendump's command, go on. Each
@@ -131,15 +135,20 @@
 #include "qemu/cpuid.h"
 #endif
 #include "qapi/error.h"
+#include "qapi/qapi-commands-misc.h"
 #include "qapi/qapi-commands-ui.h"
 #include "migration/misc.h"
 #include "migration/vmstate.h"
-#include "migration/qemu-file-types.h"
+#include "migration/qemu-file.h"
+#include "hw/core/boards.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/msix.h"
 #include "system/accel-irq.h"
 #include "system/address-spaces.h"
+#include "system/block-backend.h"
+#include "system/host-wake.h"
+#include "system/hvf.h"
 #include "system/kvm.h"
 #include "system/memory.h"
 #include "system/ramblock.h"
@@ -159,7 +168,9 @@
 #include "reims-graphics-pci-kvm.h"
 #endif
 #include "reims-graphics-pci-prefault.h"
+#include "reims-keys.h"
 #include "reims-pointer.h"
+#include "reims-pool-asks.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include <reims_vgpu.h>
@@ -200,7 +211,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(ReimsGraphicsPCIState, REIMS_GRAPHICS_PCI)
 #define REIMS_GRAPHICS_PCI_READ_LATE_MS 3000
 
 typedef struct ReimsGraphicsEvent ReimsGraphicsEvent;
-typedef struct ReimsGraphicsPoolAsk ReimsGraphicsPoolAsk;
 
 /*
  * A route applied: the ioeventfd matching `ring_id` at `addr` in `mr`, the
@@ -229,16 +239,10 @@ typedef struct ReimsGraphicsWatch {
     bool written;    /* the BH found it written, or could not tell */
 } ReimsGraphicsWatch;
 
-/*
- * A BAR's memory under the scanouts' watch, BQL protected, with what its log
- * cost since it started, which its stop logs (reims_graphics_watch_log_stop).
- */
+/* A BAR's memory under the scanouts' watch, BQL protected. */
 typedef struct ReimsGraphicsWatchLog {
     bool on;       /* the memory logs DIRTY_MEMORY_VGA */
     pcibus_t addr; /* where the guest had it mapped at the BH's last look */
-    int64_t since; /* QEMU_CLOCK_REALTIME ns, at the log's start */
-    uint64_t looks;
-    uint64_t written; /* host pages a look found written in its range */
 } ReimsGraphicsWatchLog;
 
 /*
@@ -258,9 +262,8 @@ typedef struct ReimsGraphicsHead {
     bool reading;           /* a read of the display is under way */
     bool read_late;         /* it ran past REIMS_GRAPHICS_PCI_READ_LATE_MS */
     QEMUTimer *read_bound;  /* fires that long after a read starts */
-    DisplaySurface *surface; /* the console's, which the reads fill */
-    uint8_t *pixels;        /* the last read's buffer, kept for the next */
-    size_t pixels_length;
+    uint64_t frame;         /* the count of the frame the console shows */
+    struct ReimsGraphicsReadJob *job; /* the read under way, to its BH */
 } ReimsGraphicsHead;
 
 struct ReimsGraphicsPCIState {
@@ -290,9 +293,12 @@ struct ReimsGraphicsPCIState {
     bool irqfd_made;     /* the notifier is initialised */
     RvgGraphicsDevice *device;
     VMChangeStateEntry *vm_state; /* the teardown at QEMU's quit */
+    Notifier host_wake; /* the guest's clock at the host's wake */
     NotifierWithReturn mig_notifier;
+    NotifierWithReturn precopy_notifier;
     bool mig_notifier_added;
     bool mig_quiesced;
+    bool savevm_quiesced;
     bool region_registered;
     /* The displays, display i head i: the first `displays` of them. */
     ReimsGraphicsHead heads[RVG_GRAPHICS_DISPLAYS_MAX];
@@ -331,31 +337,46 @@ struct ReimsGraphicsPCIState {
 
     /* Mutable state (BQL protected) */
     uint32_t input_buttons; /* RVG_WINDOW_BUTTON_* bits the guest was sent */
+    ReimsKeys input_keys;   /* the windows' keys, and those it was sent */
+    /*
+     * The pointer event last dropped as the VM did not run, NULL where none
+     * was since it last ran: its first run sends it.
+     */
+    ReimsGraphicsEvent *input_owed;
     int irqfd_virq;         /* the vector's MSI route while MSI-X is enabled */
     bool irqfd_unmasked;    /* the irqfd is the route's */
     /* Atomic, set under the BQL: whether a raise writes the irqfd. */
     bool irqfd_on;
     /*
-     * Where the accelerator has no irqfds and its APIC is the hypervisor's
-     * (WHPX), the vector's message while MSI-X is enabled, which a raise
-     * delivers on its own thread (whpx_send_msi_direct).
+     * A load ended and the VM has not run since: its first run raises the
+     * interrupt once (reims_graphics_pci_vm_state_change).
+     */
+    bool loaded;
+    /* The library was told that the VM waits for room on the host's disk. */
+    bool disk_full;
+    /* The windows were told that the hypervisor gave up on the VM. */
+    bool vm_failed;
+    /*
+     * Where the accelerator has no irqfds and its APIC or GIC is the
+     * hypervisor's (WHPX, HVF), the vector's message while MSI-X is enabled,
+     * which a raise delivers on its own thread (whpx_send_msi_direct,
+     * hvf_pulse_spi).
      */
     bool msi_direct_made;   /* set at realize, msi_lock initialised */
     QemuMutex msi_lock;     /* held for no call of the library's */
     bool msi_direct_on;     /* BQL protected: the vector notifiers are ours */
     bool msi_unmasked;      /* msi_lock protected: the message is current */
     MSIMessage msi_message; /* msi_lock protected */
+    uint32_t msi_spi;       /* msi_lock protected: the message's SPI on HVF */
 
     /*
      * The guest's Shared pool: the range reserved for it at realize, and the
      * library's asks to map and unmap its pieces, queued on its threads and
-     * carried out under the BQL (reims_graphics_pool_bh).
+     * carried out on the main loop (reims-pool-asks.h).
      */
     hwaddr pool_base;    /* where the range starts, once reserved */
     uint64_t pool_length; /* its length: 0 where the device has no pool */
-    QemuMutex pool_lock;
-    QSIMPLEQ_HEAD(, ReimsGraphicsPoolAsk) pool_asks; /* pool_lock protected */
-    bool pool_closed;   /* pool_lock protected: the teardown took the pieces */
+    ReimsPoolAsks pool_asks;
     QEMUBH *pool_bh;
     GPtrArray *pool_pieces; /* BQL protected: the pieces in the guest, */
                             /* sorted by address */
@@ -410,7 +431,8 @@ static void reims_graphics_pci_raise_interrupt_cb(void *ctx, uint32_t vector)
         smp_mb();
         qemu_mutex_lock(&s->msi_lock);
         if (s->msi_unmasked) {
-            sent = whpx_send_msi_direct(s->msi_message.address,
+            sent = s->msi_spi ? hvf_pulse_spi(s->msi_spi) :
+                   whpx_send_msi_direct(s->msi_message.address,
                                         s->msi_message.data);
         }
         qemu_mutex_unlock(&s->msi_lock);
@@ -544,9 +566,11 @@ static int reims_graphics_pci_direct_unmask(PCIDevice *dev, unsigned vector,
                                             MSIMessage msg)
 {
     ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(dev);
+    uint32_t spi = hvf_msi_spi(msg.address, msg.data);
 
     WITH_QEMU_LOCK_GUARD(&s->msi_lock) {
         s->msi_message = msg;
+        s->msi_spi = spi;
         s->msi_unmasked = true;
     }
     return 0;
@@ -621,6 +645,7 @@ typedef enum ReimsGraphicsEventKind {
     REIMS_GRAPHICS_EVENT_SCROLL,
     REIMS_GRAPHICS_EVENT_KEY,
     REIMS_GRAPHICS_EVENT_CLOSE,
+    REIMS_GRAPHICS_EVENT_RESUME,
     REIMS_GRAPHICS_EVENT_CURSOR_GLYPH,
     REIMS_GRAPHICS_EVENT_CURSOR_SHOW,
     REIMS_GRAPHICS_EVENT_CURSOR_MOVE,
@@ -663,23 +688,40 @@ static void reims_graphics_event_free(ReimsGraphicsEvent *event)
 }
 
 /*
+ * Whether QEMU's input layer takes input for the guest (ui/input.c): it drops
+ * what comes while the VM does not run, so a key or a button let go then would
+ * stay down in the guest. What the windows say meanwhile is kept, and the
+ * guest gets what is left of it as the VM runs (reims_graphics_input_resume).
+ */
+static bool reims_graphics_input_heard(void)
+{
+    return runstate_is_running() || runstate_check(RUN_STATE_SUSPENDED);
+}
+
+static uint32_t reims_graphics_button_map[INPUT_BUTTON__MAX] = {
+    [INPUT_BUTTON_LEFT] = RVG_WINDOW_BUTTON_LEFT,
+    [INPUT_BUTTON_RIGHT] = RVG_WINDOW_BUTTON_RIGHT,
+    [INPUT_BUTTON_MIDDLE] = RVG_WINDOW_BUTTON_MIDDLE,
+    [INPUT_BUTTON_SIDE] = RVG_WINDOW_BUTTON_SIDE,
+    [INPUT_BUTTON_EXTRA] = RVG_WINDOW_BUTTON_EXTRA,
+};
+
+/*
  * The pointer of @con's window, in its display's pixels. The guest has one
  * pointing device, whose buttons every window's pointer shares.
  */
 static void reims_graphics_input_pointer(ReimsGraphicsPCIState *s,
                                          QemuConsole *con,
-                                         ReimsGraphicsEvent *event)
+                                         const ReimsGraphicsEvent *event)
 {
-    static uint32_t button_map[INPUT_BUTTON__MAX] = {
-        [INPUT_BUTTON_LEFT] = RVG_WINDOW_BUTTON_LEFT,
-        [INPUT_BUTTON_RIGHT] = RVG_WINDOW_BUTTON_RIGHT,
-        [INPUT_BUTTON_MIDDLE] = RVG_WINDOW_BUTTON_MIDDLE,
-        [INPUT_BUTTON_SIDE] = RVG_WINDOW_BUTTON_SIDE,
-        [INPUT_BUTTON_EXTRA] = RVG_WINDOW_BUTTON_EXTRA,
-    };
     uint16_t width = MAX(event->pointer.width, 1);
     uint16_t height = MAX(event->pointer.height, 1);
 
+    if (!reims_graphics_input_heard()) {
+        g_free(s->input_owed);
+        s->input_owed = g_memdup2(event, sizeof(*event));
+        return;
+    }
     /*
      * QEMU's input layer does not clamp absolute axes, and the last pixel
      * goes as the tablet's maximum (reims-pointer.h).
@@ -690,8 +732,8 @@ static void reims_graphics_input_pointer(ReimsGraphicsPCIState *s,
     qemu_input_queue_abs(con, INPUT_AXIS_Y,
                          reims_pointer_axis(event->pointer.y, height),
                          0, height);
-    qemu_input_update_buttons(con, button_map, s->input_buttons,
-                              event->pointer.buttons);
+    qemu_input_update_buttons(con, reims_graphics_button_map,
+                              s->input_buttons, event->pointer.buttons);
     s->input_buttons = event->pointer.buttons;
     qemu_input_event_sync();
 }
@@ -762,8 +804,8 @@ static void reims_graphics_input_scroll(QemuConsole *con,
     qemu_input_event_sync();
 }
 
-static void reims_graphics_input_key(QemuConsole *con, uint16_t usage,
-                                     bool down)
+static void reims_graphics_input_send_key(QemuConsole *con, uint16_t usage,
+                                          bool down)
 {
     unsigned int lnx = 0;
 
@@ -772,6 +814,47 @@ static void reims_graphics_input_key(QemuConsole *con, uint16_t usage,
     }
     if (lnx != 0) {
         qemu_input_event_send_key_linux(con, lnx, down);
+    }
+}
+
+static void reims_graphics_input_key(ReimsGraphicsPCIState *s, QemuConsole *con,
+                                     uint16_t usage, bool down)
+{
+    if (reims_keys_event(&s->input_keys, usage, down,
+                         reims_graphics_input_heard())) {
+        reims_graphics_input_send_key(con, usage, down);
+    }
+}
+
+/*
+ * The VM runs, for the first time since its load where @loaded: the keys and
+ * the pointer the windows changed since it stopped go to the guest. A button
+ * down as the VM was saved comes up in the loaded one, let go where it was
+ * saved (usb-kbd lifts its keys itself, hw/input/hid.c).
+ */
+static void reims_graphics_input_resume(ReimsGraphicsPCIState *s, bool loaded)
+{
+    ReimsGraphicsEvent *event = s->input_owed;
+    QemuConsole *con = s->heads[0].con;
+    uint16_t usage;
+    bool down;
+
+    while (reims_keys_owed(&s->input_keys, &usage, &down)) {
+        reims_graphics_input_send_key(con, usage, down);
+    }
+    if (loaded) {
+        qemu_input_update_buttons(con, reims_graphics_button_map, UINT32_MAX,
+                                  0);
+        s->input_buttons = 0;
+        qemu_input_event_sync();
+    }
+    if (event) {
+        s->input_owed = NULL;
+        con = s->heads[event->head].con;
+        if (con) {
+            reims_graphics_input_pointer(s, con, event);
+        }
+        g_free(event);
     }
 }
 
@@ -793,7 +876,7 @@ static void reims_graphics_cursor_update(ReimsGraphicsHead *head)
     if (!head->con || !s->device) {
         return;
     }
-    at = rvg_graphics_device_cursor_position_at(s->device, head->index);
+    at = rvg_graphics_device_cursor_position(s->device, head->index);
     if (head->cursor) {
         hot_x = head->cursor->hot_x;
         hot_y = head->cursor->hot_y;
@@ -864,13 +947,38 @@ static void reims_graphics_event_bh(void *opaque)
             reims_graphics_input_scroll(head->con, &event->scroll);
             break;
         case REIMS_GRAPHICS_EVENT_KEY:
-            reims_graphics_input_key(head->con, event->key.usage,
+            reims_graphics_input_key(s, head->con, event->key.usage,
                                      event->key.down);
             break;
         case REIMS_GRAPHICS_EVENT_CLOSE:
-            /* As QEMU's own windows do: closing one powers the VM off. */
+            /*
+             * As QEMU's own windows do: closing one powers the VM off. Not
+             * while the VM is saved, which ends it once it is saved; the
+             * library asks nothing then, but a Turn Off may cross the save's
+             * start.
+             */
+            if (migration_is_running()) {
+                warn_report("reims-graphics-pci: the VM is being saved: its "
+                            "window's close does not turn it off");
+                break;
+            }
             shutdown_action = SHUTDOWN_ACTION_POWEROFF;
             qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+            break;
+        case REIMS_GRAPHICS_EVENT_RESUME:
+            /*
+             * As QMP's cont. The VM may have been resumed already, or stopped
+             * for something else since the dialog came.
+             */
+            if (runstate_check(RUN_STATE_IO_ERROR)) {
+                Error *err = NULL;
+
+                qmp_cont(&err);
+                if (err) {
+                    warn_reportf_err(err, "reims-graphics-pci: the VM does not "
+                                          "run again: ");
+                }
+            }
             break;
         case REIMS_GRAPHICS_EVENT_CURSOR_GLYPH:
             reims_graphics_cursor_glyph(head, event);
@@ -940,9 +1048,7 @@ static void reims_graphics_window_scroll_cb(void *ctx,
     ReimsGraphicsEvent *event =
         reims_graphics_event_new(REIMS_GRAPHICS_EVENT_SCROLL, head->index);
 
-    /* The fields the library's version has; the rest stay 0. */
-    memcpy(&event->scroll, scroll,
-           MIN(scroll->struct_size, sizeof(event->scroll)));
+    event->scroll = *scroll;
     reims_graphics_event_push(head->s, event);
 }
 
@@ -967,13 +1073,22 @@ static void reims_graphics_window_close_cb(void *ctx)
     reims_graphics_event_push(head->s, event);
 }
 
+/* The person chose Resume where the VM waits for room on the host's disk. */
+static void reims_graphics_window_resume_cb(void *ctx)
+{
+    ReimsGraphicsHead *head = ctx;
+    ReimsGraphicsEvent *event =
+        reims_graphics_event_new(REIMS_GRAPHICS_EVENT_RESUME, head->index);
+
+    reims_graphics_event_push(head->s, event);
+}
+
 /*
- * The cursors' callbacks, on the library's display thread: display 0's
- * (cursor_glyph, cursor_show, cursor_move) and, naming it, each other
- * display's (the _at three), for a display the device has.
+ * The cursors' callbacks, on the library's display thread, each naming a
+ * display the device has.
  */
-static void reims_graphics_cursor_glyph_at_cb(void *ctx, uint32_t display,
-                                              const RvgCursorGlyph *glyph)
+static void reims_graphics_cursor_glyph_cb(void *ctx, uint32_t display,
+                                           const RvgCursorGlyph *glyph)
 {
     ReimsGraphicsPCIState *s = ctx;
     ReimsGraphicsEvent *event;
@@ -993,15 +1108,9 @@ static void reims_graphics_cursor_glyph_at_cb(void *ctx, uint32_t display,
     reims_graphics_event_push(s, event);
 }
 
-static void reims_graphics_cursor_glyph_cb(void *ctx,
-                                           const RvgCursorGlyph *glyph)
-{
-    reims_graphics_cursor_glyph_at_cb(ctx, 0, glyph);
-}
-
 /* show is the library's byte: any value but 0 shows the cursor. */
-static void reims_graphics_cursor_show_at_cb(void *ctx, uint32_t display,
-                                             uint8_t show)
+static void reims_graphics_cursor_show_cb(void *ctx, uint32_t display,
+                                          uint8_t show)
 {
     ReimsGraphicsPCIState *s = ctx;
     ReimsGraphicsEvent *event;
@@ -1015,12 +1124,7 @@ static void reims_graphics_cursor_show_at_cb(void *ctx, uint32_t display,
     reims_graphics_event_push(s, event);
 }
 
-static void reims_graphics_cursor_show_cb(void *ctx, uint8_t show)
-{
-    reims_graphics_cursor_show_at_cb(ctx, 0, show);
-}
-
-static void reims_graphics_cursor_move_at_cb(void *ctx, uint32_t display)
+static void reims_graphics_cursor_move_cb(void *ctx, uint32_t display)
 {
     ReimsGraphicsPCIState *s = ctx;
 
@@ -1030,11 +1134,6 @@ static void reims_graphics_cursor_move_at_cb(void *ctx, uint32_t display)
     reims_graphics_event_push(
         s, reims_graphics_event_new(REIMS_GRAPHICS_EVENT_CURSOR_MOVE,
                                     display));
-}
-
-static void reims_graphics_cursor_move_cb(void *ctx)
-{
-    reims_graphics_cursor_move_at_cb(ctx, 0);
 }
 
 /* The greatest common divisor of a and b. */
@@ -1342,29 +1441,38 @@ static bool reims_graphics_route_add(ReimsGraphicsPCIState *s, uint64_t route,
 }
 
 /*
- * The library's route_doorbell and route_doorbell_page, at `addr` in `mr`:
- * on its threads as a queue is made or ends,
- * or inside a STATUS write of 0 on the vCPU or our reset. It applies the
- * change before it returns, under the BQL, which it takes where its thread
- * does not hold it: once a route is dropped no write reaches its file, so a
- * queue made again over the same ring gets every write of its own. The BQL's
- * holders wait for none of the library's threads: the teardown at QEMU's quit
- * releases the device with the BQL let go, so a call waiting for it then takes
- * it, finds the routes closed (reims_graphics_routes_close) and returns, and
- * the vCPU holds no lock of ours around the register or page write, both
- * being lockless. Under the BQL the address spaces' flat views it reads are
- * the current ones, held by reference, so a thread of the library's needs no
- * RCU registration for it.
+ * The library's route_doorbell, at BAR 0's DOORBELL or at the doorbell of page
+ * `page` in BAR 4, which only that page's process writes: on its threads as a
+ * queue is made or ends, or inside a STATUS write of 0 on the vCPU or our
+ * reset. It applies the change before it returns, under the BQL, which it
+ * takes where its thread does not hold it: once a route is dropped no write
+ * reaches its file, so a queue made again over the same ring gets every write
+ * of its own. The BQL's holders wait for a thread inside this in the device's
+ * quiesce and its save alone, for 5 s at most, which are then refused.  The
+ * teardown at QEMU's quit releases the device with the BQL let go, so a call
+ * waiting for it then takes it, finds the routes closed
+ * (reims_graphics_routes_close) and returns, and the vCPU holds no lock of
+ * ours around the register or page write, both being lockless. Under the BQL
+ * the address spaces' flat views it reads are the current ones, held by
+ * reference, so a thread of the library's needs no RCU registration for it.
  */
-static bool reims_graphics_route_at(ReimsGraphicsPCIState *s, uint64_t route,
-                                    MemoryRegion *mr, hwaddr addr,
-                                    uint32_t ring_id, int32_t bell)
+static bool reims_graphics_route_doorbell_cb(void *ctx, uint64_t route,
+                                             uint32_t page, uint32_t ring_id,
+                                             int32_t bell)
 {
+    ReimsGraphicsPCIState *s = ctx;
+    bool on_page = page != RVG_GRAPHICS_DOORBELL_REGISTER;
+    MemoryRegion *mr = on_page ? &s->doorbells : &s->registers;
+    hwaddr addr = on_page ? (hwaddr)page * RVG_GRAPHICS_DOORBELL_PAGE_SIZE
+                          : RVG_GRAPHICS_REG_DOORBELL;
     bool locked = bql_locked();
     bool taken = true;
     ReimsGraphicsRoute *r;
     int copy = -1;
 
+    if (on_page && page >= RVG_GRAPHICS_DOORBELL_PAGES) {
+        return false;
+    }
     if (bell >= 0) {
         copy = qemu_dup(bell);
         if (copy < 0) {
@@ -1387,35 +1495,6 @@ static bool reims_graphics_route_at(ReimsGraphicsPCIState *s, uint64_t route,
         bql_unlock();
     }
     return taken;
-}
-
-static bool reims_graphics_route_doorbell_cb(void *ctx, uint64_t route,
-                                             uint32_t ring_id, int32_t bell)
-{
-    ReimsGraphicsPCIState *s = ctx;
-
-    return reims_graphics_route_at(s, route, &s->registers,
-                                   RVG_GRAPHICS_REG_DOORBELL, ring_id, bell);
-}
-
-/*
- * The library's route_doorbell_page: as route_doorbell, at the doorbell of
- * page `page` in BAR 4, which only that page's process writes.
- */
-static bool reims_graphics_route_doorbell_page_cb(void *ctx, uint64_t route,
-                                                  uint32_t page,
-                                                  uint32_t ring_id,
-                                                  int32_t bell)
-{
-    ReimsGraphicsPCIState *s = ctx;
-
-    if (page >= RVG_GRAPHICS_DOORBELL_PAGES) {
-        return false;
-    }
-    return reims_graphics_route_at(s, route, &s->doorbells,
-                                   (hwaddr)page *
-                                   RVG_GRAPHICS_DOORBELL_PAGE_SIZE,
-                                   ring_id, bell);
 }
 
 #endif /* CONFIG_EVENTFD */
@@ -1454,10 +1533,11 @@ static void reims_graphics_routes_close(ReimsGraphicsPCIState *s)
  * maps, TCG's and a device's DMA (memory_access_is_direct) take it as any.
  *
  * The library asks on its threads (pool_add, pool_remove); the asks are queued
- * and carried out on the main loop, under the BQL, in order. Under WHPX the
- * add's hypervisor map runs on the asking thread first, outside the BQL
- * (whpx_map_ahead), and so does a removal's unmap (whpx_unmap_before_del);
- * under KVM, a removal's slot delete (kvm_unmap_before_del).
+ * and carried out on the main loop, under the BQL, in order. The hypervisor's
+ * part runs on the asking thread first, outside the BQL: an add's map
+ * (whpx_map_ahead, or KVM's slot, kvm_map_ahead) and a removal's unmap
+ * (whpx_unmap_before_del, kvm_unmap_before_del). The order is
+ * reims-pool-asks.h's.
  *
  * A piece leaves the guest's address space at its removal, under the BQL, but
  * a flat view of an older generation or a device's DMA map
@@ -1467,9 +1547,8 @@ static void reims_graphics_routes_close(ReimsGraphicsPCIState *s)
  *
  * Under KVM and WHPX, each piece is populated once its add is answered
  * (reims-graphics-pci-prefault.h), so the guest's first touch of it takes
- * no fault; the piece's removal stops its populate, and under KVM each run
- * of adds or removals, and each removal's slot delete ahead, pauses the
- * populate for its slot change.
+ * no fault; the piece's removal stops its populate, and under KVM each slot
+ * change pauses the populate, on the thread that makes the change.
  */
 
 #define TYPE_REIMS_GRAPHICS_POOL_PIECE "reims-graphics-pool-piece"
@@ -1480,19 +1559,6 @@ struct ReimsGraphicsPoolPiece {
     MemoryRegion mr;
     ReimsGraphicsPCIState *s;
     hwaddr gpa;
-};
-
-struct ReimsGraphicsPoolAsk {
-    bool add;
-    hwaddr gpa;
-    uint64_t size;
-    void *host;
-    bool mapped_ahead; /* whpx_map_ahead took it, or for a removal */
-                       /* whpx_unmap_before_del or kvm_unmap_before_del */
-    int64_t asked;     /* QEMU_CLOCK_REALTIME ns, at the ask */
-    int64_t map_ns;    /* the map or unmap ahead's time */
-    bool done;         /* its run added or took out its piece */
-    QSIMPLEQ_ENTRY(ReimsGraphicsPoolAsk) next;
 };
 
 static void reims_graphics_pool_piece_finalize(Object *obj)
@@ -1575,13 +1641,23 @@ static bool reims_graphics_pool_free(ReimsGraphicsPCIState *s, hwaddr gpa,
     return true;
 }
 
+/* Undoes reims_graphics_pool_map_ahead of a piece that was never added. */
+static void reims_graphics_pool_undo_map(void *opaque, const ReimsPoolAsk *ask)
+{
+    if (whpx_enabled()) {
+        whpx_unmap_ahead(ask->gpa, ask->size, ask->host);
+    } else if (kvm_enabled()) {
+        kvm_unmap_ahead(ask->gpa, ask->size);
+    }
+}
+
 /*
  * Adds @ask's piece to the guest's address space, inside the run's memory
- * transaction (reims_graphics_pool_bh); false, with nothing added, where it
+ * transaction (reims_pool_asks_run); false, with nothing added, where it
  * lies outside the pool's free range.
  */
 static bool reims_graphics_pool_add(ReimsGraphicsPCIState *s,
-                                    ReimsGraphicsPoolAsk *ask)
+                                    const ReimsPoolAsk *ask)
 {
     ReimsGraphicsPoolPiece *piece;
 
@@ -1590,8 +1666,8 @@ static bool reims_graphics_pool_add(ReimsGraphicsPCIState *s,
                           " bytes at 0x%" PRIx64 ", outside the pool's free "
                           "range: not mapped", TYPE_REIMS_GRAPHICS_PCI,
                           ask->size, ask->gpa);
-        if (ask->mapped_ahead) {
-            whpx_unmap_ahead(ask->gpa, ask->size, ask->host);
+        if (ask->ahead) {
+            reims_graphics_pool_undo_map(s, ask);
         }
         return false;
     }
@@ -1632,10 +1708,10 @@ static void reims_graphics_pool_take(ReimsGraphicsPCIState *s, guint i)
 
 /*
  * Takes @ask's piece out of the guest's address space, inside the run's
- * memory transaction (reims_graphics_pool_bh); false where there was none.
+ * memory transaction (reims_pool_asks_run); false where there was none.
  */
 static bool reims_graphics_pool_remove(ReimsGraphicsPCIState *s,
-                                       ReimsGraphicsPoolAsk *ask)
+                                       const ReimsPoolAsk *ask)
 {
     int i = reims_graphics_pool_find(s, ask->gpa);
 
@@ -1649,171 +1725,145 @@ static bool reims_graphics_pool_remove(ReimsGraphicsPCIState *s,
 }
 
 /*
- * The library's asks, carried out in order under the BQL. The asks queued
- * at the head of the queue that are of one kind, adds or removals, are a
- * run, carried out in one memory transaction, so the flat views are
- * rendered once for the run, not once an ask. Each add of a run is answered
- * once that transaction has committed and the guest's address space has
- * its piece; a removal's answer comes at its piece's end, as before. An ask
- * of the other kind starts the next run, once this one has committed.
+ * The hypervisor's map of an add's piece, on the library's thread: the map
+ * under WHPX, or KVM's slot. KVM's change of a slot waits for each vCPU in a
+ * fault, and a fault on the GPU's memory for as long as its driver allocates.
  */
-static void reims_graphics_pool_bh(void *opaque)
+static bool reims_graphics_pool_map_ahead(void *opaque,
+                                          const ReimsPoolAsk *ask)
 {
-    ReimsGraphicsPCIState *s = opaque;
-    QSIMPLEQ_HEAD(, ReimsGraphicsPoolAsk) run =
-        QSIMPLEQ_HEAD_INITIALIZER(run);
-    ReimsGraphicsPoolAsk *ask;
-    unsigned n;
-    bool add;
-    int64_t t0, held;
-
-    for (;;) {
-        n = 0;
-        WITH_QEMU_LOCK_GUARD(&s->pool_lock) {
-            ask = QSIMPLEQ_FIRST(&s->pool_asks);
-            add = ask && ask->add;
-            while (ask && ask->add == add) {
-                QSIMPLEQ_REMOVE_HEAD(&s->pool_asks, next);
-                QSIMPLEQ_INSERT_TAIL(&run, ask, next);
-                n++;
-                ask = QSIMPLEQ_FIRST(&s->pool_asks);
-            }
-        }
-        if (!n) {
-            return;
-        }
-        t0 = get_clock();
-        /* The slot changes wait for no populate call. */
-        if (s->prefault) {
-            reims_graphics_prefault_pause(s->prefault);
-        }
-        memory_region_transaction_begin();
-        QSIMPLEQ_FOREACH(ask, &run, next) {
-            ask->done = add ? reims_graphics_pool_add(s, ask)
-                            : reims_graphics_pool_remove(s, ask);
-        }
-        memory_region_transaction_commit();
-        if (s->prefault) {
-            reims_graphics_prefault_resume(s->prefault);
-        }
-        held = get_clock() - t0;
-        while ((ask = QSIMPLEQ_FIRST(&run)) != NULL) {
-            QSIMPLEQ_REMOVE_HEAD(&run, next);
-            if (ask->done && add) {
-                trace_reims_graphics_pool_add(ask->gpa, ask->size,
-                                              ask->mapped_ahead,
-                                              qemu_clock_get_ns(
-                                                  QEMU_CLOCK_REALTIME) -
-                                              ask->asked, ask->map_ns, n,
-                                              held);
-                rvg_graphics_device_pool_added(s->device, ask->gpa);
-                /* Answered first: the populate runs behind the guest. */
-                if (s->prefault) {
-                    reims_graphics_prefault_add(s->prefault, ask->gpa,
-                                                ask->size);
-                }
-            } else if (ask->done) {
-                trace_reims_graphics_pool_remove(ask->gpa, ask->size,
-                                                 ask->mapped_ahead,
-                                                 ask->map_ns, n, held);
-            }
-            g_free(ask);
-        }
+    if (whpx_enabled()) {
+        return whpx_map_ahead(ask->host, ask->gpa, ask->size);
     }
-}
-
-/* Queues @ask for the main loop; false where the teardown took the pool. */
-static bool reims_graphics_pool_queue(ReimsGraphicsPCIState *s,
-                                      ReimsGraphicsPoolAsk *ask)
-{
-    WITH_QEMU_LOCK_GUARD(&s->pool_lock) {
-        if (s->pool_closed) {
-            return false;
-        }
-        QSIMPLEQ_INSERT_TAIL(&s->pool_asks, ask, next);
-    }
-    qemu_bh_schedule(s->pool_bh);
-    return true;
+    return kvm_enabled() && kvm_map_ahead(ask->host, ask->gpa, ask->size);
 }
 
 /*
- * The library's pool_add, on its pool thread, the BQL not held: under WHPX
- * the hypervisor's map runs here, then the add is queued for the main loop.
+ * The hypervisor's unmap of a removal's piece, on the library's thread: the
+ * unmap under WHPX, or KVM's slot delete, which zaps what the populate mapped
+ * (3-8 ms a 256 MiB piece). The guest holds no mapping of the piece by now.
  */
+static bool reims_graphics_pool_unmap_ahead(void *opaque,
+                                            const ReimsPoolAsk *ask)
+{
+    if (whpx_enabled()) {
+        return whpx_unmap_before_del(ask->gpa, ask->size);
+    }
+    return kvm_enabled() && kvm_unmap_before_del(ask->gpa, ask->size);
+}
+
+static bool reims_graphics_pool_pause(void *opaque)
+{
+    ReimsGraphicsPCIState *s = opaque;
+    ReimsGraphicsPrefault *prefault = qatomic_read(&s->prefault);
+
+    if (prefault) {
+        reims_graphics_prefault_pause(prefault);
+    }
+    return prefault != NULL;
+}
+
+static void reims_graphics_pool_resume(void *opaque)
+{
+    ReimsGraphicsPCIState *s = opaque;
+
+    reims_graphics_prefault_resume(s->prefault);
+}
+
+static void reims_graphics_pool_schedule(void *opaque)
+{
+    ReimsGraphicsPCIState *s = opaque;
+
+    qemu_bh_schedule(s->pool_bh);
+}
+
+static void reims_graphics_pool_begin(void *opaque)
+{
+    memory_region_transaction_begin();
+}
+
+static bool reims_graphics_pool_carry_out(void *opaque,
+                                          const ReimsPoolAsk *ask)
+{
+    return ask->add ? reims_graphics_pool_add(opaque, ask)
+                    : reims_graphics_pool_remove(opaque, ask);
+}
+
+static void reims_graphics_pool_commit(void *opaque)
+{
+    memory_region_transaction_commit();
+}
+
+/*
+ * An add is answered here, once the guest's address space has its piece; a
+ * removal's answer comes at its piece's end.
+ */
+static void reims_graphics_pool_answer(void *opaque, const ReimsPoolAsk *ask,
+                                       unsigned n, int64_t held)
+{
+    ReimsGraphicsPCIState *s = opaque;
+
+    if (!ask->add) {
+        trace_reims_graphics_pool_remove(ask->gpa, ask->size, ask->ahead,
+                                         ask->ahead_ns, n, held);
+        return;
+    }
+    trace_reims_graphics_pool_add(ask->gpa, ask->size, ask->ahead,
+                                  get_clock() - ask->asked, ask->ahead_ns, n,
+                                  held);
+    rvg_graphics_device_pool_added(s->device, ask->gpa);
+    /* Answered first: the populate runs behind the guest. */
+    if (s->prefault) {
+        reims_graphics_prefault_add(s->prefault, ask->gpa, ask->size);
+    }
+}
+
+static const ReimsPoolOps reims_graphics_pool_ops = {
+    .map_ahead = reims_graphics_pool_map_ahead,
+    .unmap_ahead = reims_graphics_pool_unmap_ahead,
+    .undo_map = reims_graphics_pool_undo_map,
+    .pause = reims_graphics_pool_pause,
+    .resume = reims_graphics_pool_resume,
+    .schedule = reims_graphics_pool_schedule,
+    .begin = reims_graphics_pool_begin,
+    .carry_out = reims_graphics_pool_carry_out,
+    .commit = reims_graphics_pool_commit,
+    .answer = reims_graphics_pool_answer,
+};
+
+static void reims_graphics_pool_bh(void *opaque)
+{
+    ReimsGraphicsPCIState *s = opaque;
+
+    reims_pool_asks_run(&s->pool_asks);
+}
+
+/* The library's pool_add, on its pool thread, the BQL not held. */
 static void reims_graphics_pool_add_cb(void *ctx, uint64_t physical_address,
                                        void *host_address, uint64_t length)
 {
     ReimsGraphicsPCIState *s = ctx;
-    ReimsGraphicsPoolAsk *ask = g_new0(ReimsGraphicsPoolAsk, 1);
-    int64_t t0;
 
-    ask->add = true;
-    ask->gpa = physical_address;
-    ask->size = length;
-    ask->host = host_address;
-    ask->asked = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    if (whpx_enabled()) {
-        t0 = get_clock();
-        ask->mapped_ahead = whpx_map_ahead(host_address, physical_address,
-                                           length);
-        ask->map_ns = get_clock() - t0;
-    }
-    if (!reims_graphics_pool_queue(s, ask)) {
-        if (ask->mapped_ahead) {
-            whpx_unmap_ahead(ask->gpa, ask->size, ask->host);
-        }
-        g_free(ask);
-    }
+    reims_pool_ask(&s->pool_asks, true, physical_address, length,
+                   host_address);
 }
 
 /*
  * The library's pool_remove, on its pool thread before it gives the block
- * back, the BQL not held: the hypervisor's unmap under WHPX, or KVM's slot
- * delete, which zaps what the populate mapped (3-8 ms a 256 MiB piece), runs
- * here, then the removal is queued for the main loop. The guest holds no
- * mapping of the piece by now.
+ * back, the BQL not held. Once the asks are closed, the teardown takes the
+ * piece out, and its end tells the library.
  */
 static void reims_graphics_pool_remove_cb(void *ctx, uint64_t physical_address,
                                           uint64_t length)
 {
     ReimsGraphicsPCIState *s = ctx;
-    ReimsGraphicsPoolAsk *ask = g_new0(ReimsGraphicsPoolAsk, 1);
     ReimsGraphicsPrefault *prefault = qatomic_read(&s->prefault);
-    bool closed = false;
-    int64_t t0;
 
     /* Its populate stops now, not at its turn in the queue. */
     if (prefault) {
         reims_graphics_prefault_stop(prefault, physical_address, length);
     }
-    ask->gpa = physical_address;
-    ask->size = length;
-    if (whpx_enabled() || kvm_enabled()) {
-        WITH_QEMU_LOCK_GUARD(&s->pool_lock) {
-            closed = s->pool_closed;
-        }
-    }
-    /* Once closed, the teardown takes the piece out itself. */
-    if (whpx_enabled() && !closed) {
-        t0 = get_clock();
-        ask->mapped_ahead = whpx_unmap_before_del(physical_address, length);
-        ask->map_ns = get_clock() - t0;
-    } else if (kvm_enabled() && !closed) {
-        t0 = get_clock();
-        /* The delete waits for no populate call. */
-        if (prefault) {
-            reims_graphics_prefault_pause(prefault);
-        }
-        ask->mapped_ahead = kvm_unmap_before_del(physical_address, length);
-        if (prefault) {
-            reims_graphics_prefault_resume(prefault);
-        }
-        ask->map_ns = get_clock() - t0;
-    }
-    if (!reims_graphics_pool_queue(s, ask)) {
-        /* The teardown takes the piece, and its end says so. */
-        g_free(ask);
-    }
+    reims_pool_ask(&s->pool_asks, false, physical_address, length, NULL);
 }
 
 /*
@@ -1825,21 +1875,10 @@ static void reims_graphics_pool_remove_cb(void *ctx, uint64_t physical_address,
  */
 static void reims_graphics_pool_close(ReimsGraphicsPCIState *s)
 {
-    ReimsGraphicsPoolAsk *ask;
-
     if (!s->pool_bh) {
         return;
     }
-    WITH_QEMU_LOCK_GUARD(&s->pool_lock) {
-        s->pool_closed = true;
-        while ((ask = QSIMPLEQ_FIRST(&s->pool_asks)) != NULL) {
-            QSIMPLEQ_REMOVE_HEAD(&s->pool_asks, next);
-            if (ask->add && ask->mapped_ahead) {
-                whpx_unmap_ahead(ask->gpa, ask->size, ask->host);
-            }
-            g_free(ask);
-        }
-    }
+    reims_pool_asks_close(&s->pool_asks);
     if (s->pool_pieces->len > 0) {
         if (s->prefault) {
             reims_graphics_prefault_pause(s->prefault);
@@ -1889,36 +1928,6 @@ static void reims_graphics_pool_close(ReimsGraphicsPCIState *s)
  *   maps a new range writable.
  */
 
-/*
- * Stops @mr's log (@log) and says what it cost since its start: how long it
- * ran, its looks and the host pages they found written in their ranges,
- * which the looks count as they go, so the stop reads nothing of the log: a
- * walk of the BAR's bitmap here would run on the main loop, under the BQL,
- * as the desktop's first presented surface shows, and grow with the BAR. It
- * states the BAR's page count, which bounds what the log's start costs under
- * HVF: the start write-protects all of the BAR, and the first write to each
- * page exits once; after that only the pages a look clears are protected
- * again, and each page found written there cost one exit more. Under KVM
- * only the pages a look clears are write-protected, and the guest's next
- * write to one faults once in the kernel.
- */
-static void reims_graphics_watch_log_stop(MemoryRegion *mr,
-                                          ReimsGraphicsWatchLog *log,
-                                          uint32_t bar)
-{
-    uint64_t page = qemu_real_host_page_size();
-
-    memory_region_set_log(mr, false, DIRTY_MEMORY_VGA);
-    info_report("%s: BAR %u's dirty log for the scanouts' watch ran %.3f s: "
-                "%" PRIu64 " looks found %" PRIu64 " pages of %" PRIu64
-                " bytes written in their ranges, of the BAR's %" PRIu64,
-                TYPE_REIMS_GRAPHICS_PCI, bar,
-                (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - log->since) / 1e9,
-                log->looks, log->written, page,
-                memory_region_size(mr) / page);
-    *log = (ReimsGraphicsWatchLog) { .addr = log->addr };
-}
-
 /* Reads the log of BAR 2 (@scanouts false) or 5 into @written. */
 static void reims_graphics_watch_look(ReimsGraphicsPCIState *s, bool scanouts,
                                       const ReimsGraphicsWatch *spans,
@@ -1956,10 +1965,10 @@ static void reims_graphics_watch_look(ReimsGraphicsPCIState *s, bool scanouts,
     if (any && !log->on) {
         memory_region_set_log(mr, true, DIRTY_MEMORY_VGA);
         log->on = true;
-        log->since = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         moved = true;
     } else if (!any && log->on) {
-        reims_graphics_watch_log_stop(mr, log, bar);
+        memory_region_set_log(mr, false, DIRTY_MEMORY_VGA);
+        log->on = false;
     }
     if (!any) {
         return;
@@ -1971,10 +1980,6 @@ static void reims_graphics_watch_look(ReimsGraphicsPCIState *s, bool scanouts,
     log->addr = addr;
     snap = memory_region_snapshot_and_clear_dirty(mr, start, end - start,
                                                   DIRTY_MEMORY_VGA);
-    log->looks++;
-    for (first = start; first < end; first += page) {
-        log->written += memory_region_snapshot_get_dirty(mr, snap, first, page);
-    }
     for (i = 0; i < s->displays; i++) {
         if (!spans[i].on || spans[i].bar != bar || written[i]) {
             continue;
@@ -2083,12 +2088,12 @@ static void reims_graphics_watch_close(ReimsGraphicsPCIState *s)
         }
     }
     if (s->watch_logs[0].on) {
-        reims_graphics_watch_log_stop(&s->region, &s->watch_logs[0],
-                                      RVG_GRAPHICS_PCI_BAR_REGION);
+        memory_region_set_log(&s->region, false, DIRTY_MEMORY_VGA);
+        s->watch_logs[0].on = false;
     }
     if (s->watch_logs[1].on) {
-        reims_graphics_watch_log_stop(&s->scanouts, &s->watch_logs[1],
-                                      RVG_GRAPHICS_PCI_BAR_SCANOUTS);
+        memory_region_set_log(&s->scanouts, false, DIRTY_MEMORY_VGA);
+        s->watch_logs[1].on = false;
     }
 }
 
@@ -2325,16 +2330,37 @@ static void reims_graphics_connected_set(Object *obj, Visitor *v,
     }
 }
 
-/* The x-pool-grow property: asks the library for that many more bytes. */
-static void reims_graphics_pool_grow_set(Object *obj, Visitor *v,
-                                         const char *name, void *opaque,
-                                         Error **errp)
+/*
+ * The `cursor-display` property's get: the display the guest's cursor is on
+ * (rvg_graphics_device_cursor_display), over which the guest scales the
+ * usb-tablet's position.
+ */
+static void reims_graphics_cursor_display_get(Object *obj, Visitor *v,
+                                              const char *name, void *opaque,
+                                              Error **errp)
 {
     ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
-    uint64_t value;
-    RvgStatus status;
+    uint32_t display =
+        s->device ? rvg_graphics_device_cursor_display(s->device) : 0;
 
-    if (!visit_type_uint64(v, name, &value, errp)) {
+    visit_type_uint32(v, name, &display, errp);
+}
+
+/*
+ * The `cursor-display` property's set: has the guest move its cursor to the
+ * middle of a display (rvg_graphics_device_bring_cursor), which the property
+ * reads once the guest has. reims-ctl sets it before it moves the tablet over
+ * QMP on a VM with several displays plugged in; a window's pointer moves the
+ * cursor by itself. It runs under the BQL and waits for nothing.
+ */
+static void reims_graphics_cursor_display_set(Object *obj, Visitor *v,
+                                              const char *name, void *opaque,
+                                              Error **errp)
+{
+    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+    uint32_t display;
+
+    if (!visit_type_uint32(v, name, &display, errp)) {
         return;
     }
     if (!s->device) {
@@ -2342,10 +2368,11 @@ static void reims_graphics_pool_grow_set(Object *obj, Visitor *v,
                    TYPE_REIMS_GRAPHICS_PCI);
         return;
     }
-    status = rvg_graphics_device_pool_grow(s->device, value);
-    if (status != RVG_OK) {
-        error_setg(errp, "%s: rvg_graphics_device_pool_grow: %s",
-                   TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
+    if (!rvg_graphics_device_bring_cursor(s->device, display)) {
+        error_setg(errp, "%s: the guest can't move its cursor to display %"
+                   PRIu32 ": its driver has not started or takes no such "
+                   "request, or that display shows nothing",
+                   TYPE_REIMS_GRAPHICS_PCI, display);
     }
 }
 
@@ -2408,13 +2435,45 @@ static void reims_graphics_stop_request_set(Object *obj, Visitor *v,
 
 /* ------ The consoles: what each display shows, read back ------ */
 
+/*
+ * A console's surface is a frame of the library's (RvgDisplayFrame): the GPU
+ * draws the display and copies it into the frame's memory, which QEMU's
+ * displays read as they read any surface, so no CPU copies it on the way. The
+ * console flips to each new frame, and the surface it leaves gives its frame
+ * back as the last holder of its image lets go of it
+ * (reims_graphics_pci_frame_gone).
+ *
+ * The GPU never writes a frame QEMU holds, so no surface changes under its
+ * readers:
+ *  - A display's refresh (VNC's compare with what its clients have, SPICE's)
+ *    starts the next read and then reads the surface, while the GPU draws: it
+ *    reads one whole frame, never parts of two.
+ *  - A screendump is one whole frame too, one answered while its read is late
+ *    among them (reims_graphics_pci_read_bound).
+ *  - A mode of another size comes as a frame of that size. The surface of the
+ *    old size stays as it is until the console flips.
+ *  - The teardown closes the consoles, whose surfaces go, and gives back the
+ *    frame of a read whose BH has not run, before the library's release of
+ *    the device, which waits for every frame. A read still waiting for the
+ *    GPU keeps the device, and its frame with it, to the exit.
+ *  - A save holds nothing of a frame, and a load makes the next one new. A
+ *    device made for a load gives black frames until it.
+ *  - A lost GPU device leaves the frames' memory mapped: the console shows
+ *    the last frame, and each read fails with a log line.
+ *
+ * Where the display still shows the console's frame the library gives none,
+ * with no use of the GPU, and nothing is told to QEMU's displays. Where it has
+ * no such memory for a frame, the read fails with a log line, and the console
+ * shows the last frame.
+ */
 typedef struct ReimsGraphicsReadJob {
     ReimsGraphicsHead *head;
     RvgGraphicsDevice *device;
-    /* length bytes; the read fills height rows of width * 4, x8r8g8b8 */
+    /* The count of the console's frame, then of what the display shows */
+    uint64_t count;
+    /* The new frame, or NULL: its pixels, x8r8g8b8, rows of width * 4 bytes */
+    RvgDisplayFrame *frame;
     uint8_t *pixels;
-    size_t length;
-    /* The display's mode when the read ran */
     uint32_t width;
     uint32_t height;
     RvgStatus status;
@@ -2430,25 +2489,15 @@ static int reims_graphics_pci_do_read(void *opaque)
 
     /*
      * This runs on a pool thread, not under the BQL: the read waits for its
-     * draw on the GPU. The library gives the mode's size whatever it answers,
-     * so a buffer too small for the mode is made its size, and the read runs
-     * once more.
+     * draw on the GPU.
      */
-    job->status = rvg_graphics_device_read_display_at(job->device, head->index,
-                                                      job->pixels, job->length,
-                                                      &job->width,
-                                                      &job->height);
-    if (job->status == RVG_ERR_INVALID_ARGUMENT &&
-        (size_t)job->width * job->height * 4 > job->length) {
-        job->length = (size_t)job->width * job->height * 4;
-        job->pixels = g_realloc(job->pixels, job->length);
-        job->status = rvg_graphics_device_read_display_at(job->device,
-                                                          head->index,
-                                                          job->pixels,
-                                                          job->length,
-                                                          &job->width,
-                                                          &job->height);
-    }
+    job->status = rvg_graphics_device_display_frame_at(job->device,
+                                                       head->index,
+                                                       &job->count,
+                                                       &job->frame,
+                                                       &job->pixels,
+                                                       &job->width,
+                                                       &job->height);
     WITH_QEMU_LOCK_GUARD(&s->read_lock) {
         head->read_running = false;
         qemu_cond_broadcast(&s->read_ended);
@@ -2458,44 +2507,45 @@ static int reims_graphics_pci_do_read(void *opaque)
     return 0;
 }
 
+/* Nothing holds a surface's image any more: its frame goes back. */
+static void reims_graphics_pci_frame_gone(pixman_image_t *image, void *frame)
+{
+    rvg_display_frame_release(frame);
+}
+
 static void reims_graphics_pci_read_done_bh(void *opaque)
 {
     ReimsGraphicsReadJob *job = opaque;
     ReimsGraphicsHead *head = job->head;
-    DisplaySurface *surface = head->surface;
-    size_t stride = (size_t)job->width * 4;
-    uint32_t y;
+    DisplaySurface *surface;
 
     assert(bql_locked());
     head->reading = false;
     head->read_late = false;
+    head->job = NULL;
     if (head->read_bound) {
         timer_del(head->read_bound);
     }
     if (job->status != RVG_OK) {
         qemu_log_mask(LOG_GUEST_ERROR,
-                      "%s: rvg_graphics_device_read_display_at %u: %s\n",
+                      "%s: rvg_graphics_device_display_frame_at %u: %s\n",
                       TYPE_REIMS_GRAPHICS_PCI, head->index,
                       rvg_status_message(job->status));
-    } else if (head->con) {
-        if (!surface || surface_width(surface) != job->width ||
-            surface_height(surface) != job->height) {
-            /* The console frees the surface it had. */
-            surface = qemu_create_displaysurface(job->width, job->height);
-            head->surface = surface;
-            qemu_console_set_surface(head->con, surface);
-        }
-        /* The pixels have the surface's size and pixman's x8r8g8b8 layout. */
-        for (y = 0; y < job->height; y++) {
-            memcpy((uint8_t *)surface_data(surface) +
-                   (size_t)y * surface_stride(surface),
-                   job->pixels + y * stride, stride);
-        }
+    } else if (job->frame && head->con) {
+        surface = qemu_create_displaysurface_from(job->width, job->height,
+                                                  PIXMAN_LE_x8r8g8b8,
+                                                  job->width * 4, job->pixels);
+        pixman_image_set_destroy_function(surface->image,
+                                          reims_graphics_pci_frame_gone,
+                                          job->frame);
+        head->frame = job->count;
+        /* The console frees the surface it had. */
+        qemu_console_set_surface(head->con, surface);
         qemu_console_update_full(head->con);
+    } else {
+        /* No new frame, or no console to show it. */
+        rvg_display_frame_release(job->frame);
     }
-    g_free(head->pixels);
-    head->pixels = job->pixels;
-    head->pixels_length = job->length;
     g_free(job);
     /*
      * The update gfx_update asked for, if one did, read or not: an update
@@ -2559,10 +2609,8 @@ static bool reims_graphics_pci_gfx_update(void *opaque)
     job = g_new0(ReimsGraphicsReadJob, 1);
     job->head = head;
     job->device = s->device;
-    job->pixels = head->pixels;
-    job->length = head->pixels_length;
-    head->pixels = NULL;
-    head->pixels_length = 0;
+    job->count = head->frame;
+    head->job = job;
     WITH_QEMU_LOCK_GUARD(&s->read_lock) {
         head->read_running = true;
     }
@@ -2631,8 +2679,7 @@ static void reims_graphics_pci_init(Object *obj)
     s->routes = g_hash_table_new(g_int64_hash, g_int64_equal);
     qemu_mutex_init(&s->read_lock);
     qemu_cond_init(&s->read_ended);
-    qemu_mutex_init(&s->pool_lock);
-    QSIMPLEQ_INIT(&s->pool_asks);
+    reims_pool_asks_init(&s->pool_asks, &reims_graphics_pool_ops, s);
     qemu_mutex_init(&s->watch_lock);
     s->watch_logs[0].addr = PCI_BAR_UNMAPPED;
     s->watch_logs[1].addr = PCI_BAR_UNMAPPED;
@@ -2680,8 +2727,12 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
     ReimsGraphicsHead *head;
     uint32_t i;
 
+    if (quit && s->prefault) {
+        reims_graphics_prefault_stop_ram(s->prefault);
+    }
     if (s->mig_notifier_added) {
         migration_remove_notifier(&s->mig_notifier);
+        precopy_remove_notifier(&s->precopy_notifier);
         s->mig_notifier_added = false;
     }
     if (s->region_registered) {
@@ -2691,6 +2742,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
     if (s->vm_state) {
         qemu_del_vm_change_state_handler(s->vm_state);
         s->vm_state = NULL;
+        notifier_remove(&s->host_wake);
     }
     for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
         head = &s->heads[i];
@@ -2704,7 +2756,6 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
             qemu_console_hw_update_done(head->con);
             qemu_graphic_console_close(head->con);
             head->con = NULL;
-            head->surface = NULL;
         }
         /* The bound serves the console's updates, which have ended. */
         timer_free(head->read_bound);
@@ -2724,9 +2775,11 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
     }
     for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
         head = &s->heads[i];
-        g_free(head->pixels);
-        head->pixels = NULL;
-        head->pixels_length = 0;
+        /* A read that ended and whose BH has not run: its frame goes too. */
+        if (head->job) {
+            rvg_display_frame_release(head->job->frame);
+            head->job->frame = NULL;
+        }
     }
     reims_graphics_routes_close(s);
     if (s->doorbell_added) {
@@ -2765,6 +2818,7 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
             reims_graphics_event_free(event);
         }
     }
+    g_clear_pointer(&s->input_owed, g_free);
     for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
         cursor_unref(s->heads[i].cursor);
         s->heads[i].cursor = NULL;
@@ -2888,6 +2942,19 @@ static void reims_graphics_pci_check_low_ram(void)
     }
 }
 
+/* Whether a drive's write found the host's disk full since the VM last ran. */
+static bool reims_graphics_disk_full(void)
+{
+    BlockBackend *blk;
+
+    for (blk = blk_all_next(NULL); blk; blk = blk_all_next(blk)) {
+        if (blk_iostatus(blk) == BLOCK_DEVICE_IO_STATUS_NOSPACE) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /*
  * At QEMU's quit, once the main loop ended and vm_shutdown stopped the VM for
  * good, its vCPUs paused, with the BQL held: the device is torn down while
@@ -2910,13 +2977,56 @@ static void reims_graphics_pci_check_low_ram(void)
  * quiesce at the end of QEMU's cleanup then stops its GPU work, and QEMU ends
  * with _exit, so the driver's exit handlers never run with the GPU device
  * live.
+ *
+ * As a VM first runs after a load, the vector is raised once. An interrupt the
+ * library raises while the load goes on can come before QEMU puts the vCPUs'
+ * saved APICs, which then drop it, and the library raises no other until the
+ * guest has read the ring it told of. The handlers run after every state is
+ * put and before the vCPUs start; a guest with nothing to read finds its rings
+ * empty. Each run gives the guest the input its windows had while the VM did
+ * not run (reims_graphics_input_resume). A run after a stop has the library
+ * tell the guest to set its clock, as its counter may not have counted the
+ * stop; a load told it itself.
+ *
+ * A VM stopped because a write found the host's disk full, which QEMU holds
+ * (werror=enospc, a drive's default), looks at its window like a guest that
+ * hangs, so the library tells the person there, until the VM runs. So does one
+ * the hypervisor could not go on with, which nothing but a reset lets run.
  */
 static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
                                                RunState state)
 {
     ReimsGraphicsPCIState *s = opaque;
 
-    if (running || state != RUN_STATE_SHUTDOWN ||
+    if (running) {
+        if (s->disk_full) {
+            s->disk_full = false;
+            rvg_graphics_device_disk_full(s->device, false);
+        }
+        if (s->vm_failed) {
+            s->vm_failed = false;
+            rvg_graphics_device_vm_failed(s->device, false);
+        }
+        reims_graphics_input_resume(s, s->loaded);
+        if (s->loaded) {
+            s->loaded = false;
+            reims_graphics_pci_raise_interrupt_cb(s, 0);
+        } else {
+            rvg_graphics_device_resumed(s->device);
+        }
+        return;
+    }
+    if (state == RUN_STATE_IO_ERROR && reims_graphics_disk_full()) {
+        s->disk_full = true;
+        rvg_graphics_device_disk_full(s->device, true);
+        return;
+    }
+    if (state == RUN_STATE_INTERNAL_ERROR) {
+        s->vm_failed = true;
+        rvg_graphics_device_vm_failed(s->device, true);
+        return;
+    }
+    if (state != RUN_STATE_SHUTDOWN ||
         shutdown_action == SHUTDOWN_ACTION_PAUSE) {
         return;
     }
@@ -2925,6 +3035,21 @@ static void reims_graphics_pci_vm_state_change(void *opaque, bool running,
         memory_region_set_enabled(&s->scanouts, false);
     }
     reims_graphics_pci_teardown(s, true);
+}
+
+/*
+ * The host has slept, and the guest's time counter may have stood still: a
+ * KVM guest's does where the host's TSC began again at zero. The guest is told
+ * to set its clock; one whose VM is stopped is told as it runs.
+ */
+static void reims_graphics_pci_host_woke(Notifier *notifier, void *data)
+{
+    ReimsGraphicsPCIState *s =
+        container_of(notifier, ReimsGraphicsPCIState, host_wake);
+
+    if (runstate_is_running()) {
+        rvg_graphics_device_resumed(s->device);
+    }
 }
 
 /*
@@ -2978,6 +3103,74 @@ static G_NORETURN void reims_graphics_pci_end(const char *where, int status)
 
 /* Whether a device registered the hooks: once per process, for every device. */
 static bool reims_graphics_pci_exit_hooked;
+
+/* The pre-fault that takes the guest's RAM, the VM's one. */
+static ReimsGraphicsPrefault *reims_graphics_pci_ram_prefault;
+
+/* Whether @section, of the guest's address space, is the machine's RAM. */
+static bool reims_graphics_pci_is_ram(const MemoryRegionSection *section)
+{
+    const MemoryRegion *ram = MACHINE(qdev_get_machine())->ram;
+
+    return ram && section->mr->ram_block &&
+           section->mr->ram_block == ram->ram_block;
+}
+
+static void reims_graphics_pci_ram_add(MemoryListener *listener,
+                                       MemoryRegionSection *section)
+{
+    if (reims_graphics_pci_is_ram(section)) {
+        reims_graphics_prefault_map_ram(reims_graphics_pci_ram_prefault,
+                                        section->offset_within_address_space,
+                                        int128_get64(section->size));
+    }
+}
+
+static void reims_graphics_pci_ram_del(MemoryListener *listener,
+                                       MemoryRegionSection *section)
+{
+    if (reims_graphics_pci_is_ram(section)) {
+        reims_graphics_prefault_unmap_ram(reims_graphics_pci_ram_prefault,
+                                          section->offset_within_address_space,
+                                          int128_get64(section->size));
+    }
+}
+
+/*
+ * One above the accelerator's own listener, so an add comes behind its map
+ * of the range and a del ahead of its unmap: what the pre-fault holds as
+ * mapped is mapped.
+ */
+static MemoryListener reims_graphics_pci_ram_listener = {
+    .name = "reims-graphics-ram",
+    .region_add = reims_graphics_pci_ram_add,
+    .region_del = reims_graphics_pci_ram_del,
+    .priority = MEMORY_LISTENER_PRIORITY_ACCEL + 1,
+};
+
+/*
+ * Once the machine is made, with the guest's address space whole and before
+ * a vCPU runs, under the BQL: the guest's RAM goes to the pre-fault's thread
+ * (reims-ram-prefault.h), which takes it beside the vCPUs, and so does each
+ * range of it that is mapped again later.
+ */
+static void reims_graphics_pci_ram_ready(Notifier *notifier, void *data)
+{
+    ReimsGraphicsPrefault *prefault = reims_graphics_prefault_get();
+
+    if (prefault && reims_graphics_prefault_takes_ram(prefault)) {
+        reims_graphics_pci_ram_prefault = prefault;
+        memory_listener_register(&reims_graphics_pci_ram_listener,
+                                 &address_space_memory);
+    }
+}
+
+static Notifier reims_graphics_pci_ram_notifier = {
+    .notify = reims_graphics_pci_ram_ready,
+};
+
+/* Whether a device registered it: once per process, for every device. */
+static bool reims_graphics_pci_ram_hooked;
 
 /*
  * Whether QEMU's cleanup quiesced the library and its answer let the exit go
@@ -3094,6 +3287,71 @@ static bool reims_graphics_linux_floor(Error **errp)
     return true;
 }
 
+/*
+ * The error of a save or load the library refused: "reims-graphics-pci: "
+ * and its reason @why, a sentence of its own, or where it gave none, that the
+ * device @what and the status's message. A user reads it: reims-ctl shows
+ * what follows the device's name.
+ */
+static void reims_graphics_pci_refused(Error **errp, const char *what,
+                                       RvgStatus status, const char *why)
+{
+    if (why[0]) {
+        error_setg(errp, "%s: %s", TYPE_REIMS_GRAPHICS_PCI, why);
+    } else {
+        error_setg(errp, "%s: the device %s: %s", TYPE_REIMS_GRAPHICS_PCI,
+                   what, rvg_status_message(status));
+    }
+}
+
+/*
+ * Quiesces the device for a save of the VM's state, before any of its RAM is
+ * written: the GPU and the library's threads would otherwise change RAM
+ * already written. A save the library would refuse is refused first, before
+ * the quiesce stops the device: the error fails the save at once, and the
+ * guest runs on with its device. The device's save asks every refusal again.
+ */
+static int reims_graphics_pci_save_begin(ReimsGraphicsPCIState *s,
+                                         Error **errp)
+{
+    char why[RVG_WHY_LENGTH];
+    RvgStatus status;
+
+    status = rvg_graphics_device_snapshot_check(s->device, why, sizeof(why));
+    if (status == RVG_OK) {
+        status = rvg_graphics_device_quiesce(s->device, why, sizeof(why));
+    }
+    if (status != RVG_OK) {
+        reims_graphics_pci_refused(errp, "cannot be saved now", status, why);
+        return -1;
+    }
+    reims_graphics_pool_bh(s);
+    return 0;
+}
+
+/*
+ * The `snapshot-refusal` property's get: why a save of the VM asked now would
+ * be refused, the library's reason, or "" where it would not. Nothing is
+ * stopped or written, and the guest runs on, so a save asks again as it
+ * begins. reims-ctl's suspend reads it before it touches the VM.
+ */
+static char *reims_graphics_snapshot_refusal_get(Object *obj, Error **errp)
+{
+    ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
+    char why[RVG_WHY_LENGTH];
+    RvgStatus status;
+
+    if (!s->device) {
+        return g_strdup("");
+    }
+    status = rvg_graphics_device_snapshot_check(s->device, why, sizeof(why));
+    if (status == RVG_OK) {
+        return g_strdup("");
+    }
+    return g_strdup(why[0] ? why : rvg_status_message(status));
+}
+
+/* A migration, to a file among them, from its setup to its end or failure. */
 static int reims_graphics_pci_mig_notify(NotifierWithReturn *notify,
                                          MigrationEvent *e, Error **errp)
 {
@@ -3106,27 +3364,9 @@ static int reims_graphics_pci_mig_notify(NotifierWithReturn *notify,
     switch (e->type) {
     case MIG_EVENT_SETUP:
         if (!s->mig_quiesced) {
-            /*
-             * A save the library would refuse is refused here, before the
-             * quiesce stops the device for the whole migration and before any
-             * RAM is sent: a setup notifier's error fails the migration at
-             * once, and the guest runs on with its device. The device's save
-             * asks every refusal again.
-             */
-            RvgStatus status = rvg_graphics_device_snapshot_check(s->device);
-            if (status != RVG_OK) {
-                error_setg(errp, "%s: the device cannot be saved now: %s (the "
-                           "library's \"snapshot refused\" line says why)",
-                           TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
+            if (reims_graphics_pci_save_begin(s, errp)) {
                 return -1;
             }
-            status = rvg_graphics_device_quiesce(s->device);
-            if (status != RVG_OK) {
-                error_setg(errp, "%s: rvg_graphics_device_quiesce failed: %s",
-                           TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
-                return -1;
-            }
-            reims_graphics_pool_bh(s);
             s->mig_quiesced = true;
         }
         break;
@@ -3143,83 +3383,148 @@ static int reims_graphics_pci_mig_notify(NotifierWithReturn *notify,
     return 0;
 }
 
-static int reims_graphics_vgpu_snapshot_put(QEMUFile *f, void *pv, size_t size,
-                                            const VMStateField *field,
-                                            JSONWriter *vmdesc)
+/*
+ * savevm's internal snapshot, which sends none of a migration's events
+ * (reims_graphics_pci_mig_notify): from the end of its setup, ahead of its
+ * RAM, to its end or failure. A migration, which sends these too, has
+ * quiesced the device before them and holds it past them.
+ */
+static int reims_graphics_pci_precopy_notify(NotifierWithReturn *notify,
+                                             void *data, Error **errp)
 {
-    ReimsGraphicsPCIState *s = pv;
-    uint8_t *data = NULL;
-    uintptr_t len = 0;
-    uintptr_t off = 0;
-    RvgStatus status;
+    ReimsGraphicsPCIState *s =
+        container_of(notify, ReimsGraphicsPCIState, precopy_notifier);
+    PrecopyNotifyData *pnd = data;
 
-    if (!s->device) {
-        qemu_put_be64(f, 0);
+    if (!s->device || s->mig_quiesced) {
         return 0;
     }
-    status = rvg_graphics_device_snapshot_save(s->device, &data, &len);
-    if (status != RVG_OK) {
-        error_report("%s: rvg_graphics_device_snapshot_save failed: %s",
-                     TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
-        return -EIO;
-    }
-    qemu_put_be64(f, (uint64_t)len);
-    while (off < len) {
-        size_t chunk = (size_t)MIN(len - off, (uintptr_t)(1 * MiB));
-        qemu_put_buffer(f, data + off, chunk);
-        off += chunk;
-    }
-    rvg_graphics_snapshot_free(data, len);
-    return qemu_file_get_error(f);
-}
-
-static int reims_graphics_vgpu_snapshot_get(QEMUFile *f, void *pv, size_t size,
-                                            const VMStateField *field)
-{
-    ReimsGraphicsPCIState *s = pv;
-    uint64_t len = qemu_get_be64(f);
-    uint8_t *buf = NULL;
-    uint64_t off = 0;
-    RvgStatus status;
-
-    if (qemu_file_get_error(f)) {
-        return qemu_file_get_error(f);
-    }
-    if (len == 0) {
-        return 0;
-    }
-    if (len > (uint64_t)8 * GiB || !s->device) {
-        error_report("%s: invalid vgpu snapshot length %" PRIu64,
-                     TYPE_REIMS_GRAPHICS_PCI, len);
-        return -EINVAL;
-    }
-    buf = g_try_malloc(len);
-    if (!buf) {
-        return -ENOMEM;
-    }
-    while (off < len) {
-        size_t chunk = (size_t)MIN(len - off, (uint64_t)(1 * MiB));
-        size_t got = qemu_get_buffer(f, buf + off, chunk);
-        if (got != chunk) {
-            g_free(buf);
-            return -EIO;
+    switch (pnd->reason) {
+    case PRECOPY_NOTIFY_SETUP:
+        if (reims_graphics_pci_save_begin(s, errp)) {
+            return -1;
         }
-        off += got;
-    }
-    status = rvg_graphics_device_snapshot_load(s->device, buf, (size_t)len);
-    g_free(buf);
-    if (status != RVG_OK) {
-        error_report("%s: rvg_graphics_device_snapshot_load failed: %s",
-                     TYPE_REIMS_GRAPHICS_PCI, rvg_status_message(status));
-        return -EIO;
+        s->savevm_quiesced = true;
+        break;
+    case PRECOPY_NOTIFY_CLEANUP:
+        if (s->savevm_quiesced) {
+            rvg_graphics_device_unquiesce(s->device);
+            s->savevm_quiesced = false;
+        }
+        break;
+    default:
+        break;
     }
     return 0;
 }
 
+/* The library's bytes of a save, into the migration's stream @ctx. */
+static bool reims_graphics_pci_snapshot_write(void *ctx, const uint8_t *data,
+                                              size_t length)
+{
+    QEMUFile *f = ctx;
+
+    qemu_put_buffer(f, data, length);
+    return qemu_file_get_error(f) == 0;
+}
+
+/* The library's bytes of a load, from the migration's stream @ctx. */
+static bool reims_graphics_pci_snapshot_read(void *ctx, uint8_t *data,
+                                             size_t length)
+{
+    return qemu_get_buffer(ctx, data, length) == length;
+}
+
+/*
+ * The error of a save or load: the stream's own where it failed, which says
+ * more than the library, whose read or write it refused, can.
+ */
+static void reims_graphics_pci_stream_refused(Error **errp, QEMUFile *f,
+                                              const char *what,
+                                              RvgStatus status,
+                                              const char *why)
+{
+    int ret = qemu_file_get_error(f);
+
+    if (ret) {
+        error_setg(errp, "%s: the device %s: %s", TYPE_REIMS_GRAPHICS_PCI,
+                   what, strerror(-ret));
+    } else {
+        reims_graphics_pci_refused(errp, what, status, why);
+    }
+}
+
+/*
+ * The vmstate of the library's state: whether there is a device, then the
+ * library's own stream, which knows its end.
+ */
+static bool reims_graphics_vgpu_snapshot_save(QEMUFile *f, void *pv,
+                                              size_t size,
+                                              const VMStateField *field,
+                                              JSONWriter *vmdesc, Error **errp)
+{
+    ReimsGraphicsPCIState *s = pv;
+    char why[RVG_WHY_LENGTH];
+    RvgStatus status;
+
+    qemu_put_byte(f, s->device != NULL);
+    if (!s->device) {
+        return true;
+    }
+    status = rvg_graphics_device_snapshot_save(
+        s->device, reims_graphics_pci_snapshot_write, f, why, sizeof(why));
+    if (status != RVG_OK) {
+        reims_graphics_pci_stream_refused(errp, f, "was not saved", status,
+                                          why);
+        return false;
+    }
+    return true;
+}
+
+static bool reims_graphics_vgpu_snapshot_load(QEMUFile *f, void *pv,
+                                              size_t size,
+                                              const VMStateField *field,
+                                              Error **errp)
+{
+    ReimsGraphicsPCIState *s = pv;
+    char why[RVG_WHY_LENGTH];
+    bool saved = qemu_get_byte(f);
+    RvgStatus status;
+
+    if (!saved && !s->device) {
+        return true;
+    }
+    if (!saved) {
+        error_setg(errp, "%s: the VM was saved without its GPU device, and "
+                   "this one has it", TYPE_REIMS_GRAPHICS_PCI);
+        return false;
+    }
+    if (!s->device) {
+        error_setg(errp, "%s: the VM was saved with its GPU device, and this "
+                   "one has none", TYPE_REIMS_GRAPHICS_PCI);
+        return false;
+    }
+    /*
+     * The library reads inside its call, which this coroutine must not leave:
+     * the main loop would run other callers of the device on the same thread.
+     */
+    if (!qemu_file_set_blocking(f, true, errp)) {
+        return false;
+    }
+    status = rvg_graphics_device_snapshot_load(
+        s->device, reims_graphics_pci_snapshot_read, f, why, sizeof(why));
+    if (status != RVG_OK) {
+        reims_graphics_pci_stream_refused(errp, f, "was not loaded", status,
+                                          why);
+        return false;
+    }
+    return qemu_file_set_blocking(f, false, errp);
+}
+
 static const VMStateInfo vmstate_info_reims_vgpu_snapshot = {
     .name = "reims-vgpu-snapshot",
-    .get = reims_graphics_vgpu_snapshot_get,
-    .put = reims_graphics_vgpu_snapshot_put,
+    .load = reims_graphics_vgpu_snapshot_load,
+    .save = reims_graphics_vgpu_snapshot_save,
 };
 
 static int reims_graphics_pci_post_load(void *opaque, int version_id)
@@ -3229,6 +3534,10 @@ static int reims_graphics_pci_post_load(void *opaque, int version_id)
 
     /* Synchronously map all restored Shared Pool pieces into guest GPA before cont. */
     reims_graphics_pool_bh(s);
+    /* BAR 5's bytes came with the library's state, which has it open or not. */
+    if (s->scanouts_made) {
+        reims_graphics_scanouts_follow(s);
+    }
 
     if (msix_enabled(dev)) {
         if (s->irqfd_made) {
@@ -3237,17 +3546,23 @@ static int reims_graphics_pci_post_load(void *opaque, int version_id)
             reims_graphics_pci_direct_enable(s);
         }
     }
+    s->loaded = true;
     return 0;
 }
 
 static const VMStateDescription vmstate_reims_graphics_pci = {
     .name = TYPE_REIMS_GRAPHICS_PCI,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = reims_graphics_pci_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, ReimsGraphicsPCIState),
         VMSTATE_MSIX(parent_obj, ReimsGraphicsPCIState),
+        /*
+         * Which displays are plugged in, as the library's state, below, plugs
+         * them: it refuses a save whose displays are others.
+         */
+        VMSTATE_UINT32(connected, ReimsGraphicsPCIState),
         {
             .name   = "reims_vgpu_snapshot",
             .info   = &vmstate_info_reims_vgpu_snapshot,
@@ -3271,11 +3586,7 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         .cursor_move = reims_graphics_cursor_move_cb,
 #ifdef CONFIG_EVENTFD
         .route_doorbell = reims_graphics_route_doorbell_cb,
-        .route_doorbell_page = reims_graphics_route_doorbell_page_cb,
 #endif
-        .cursor_glyph_at = reims_graphics_cursor_glyph_at_cb,
-        .cursor_show_at = reims_graphics_cursor_show_at_cb,
-        .cursor_move_at = reims_graphics_cursor_move_at_cb,
         .pool_add = reims_graphics_pool_add_cb,
         .pool_remove = reims_graphics_pool_remove_cb,
         .scanout_written = reims_graphics_pci_scanout_written_cb,
@@ -3295,8 +3606,6 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         .callbacks = &callbacks,
         .guest_arch = target_aarch64() ? RVG_GUEST_ARCH_ARM64
                                        : RVG_GUEST_ARCH_X86_64,
-        /* BAR 4 is registered below, its writes sent to the library. */
-        .doorbell_pages = 1,
     };
     g_autoptr(GArray) ranges = g_array_new(false, false,
                                            sizeof(RvgMemoryRange));
@@ -3347,6 +3656,7 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
             .key = reims_graphics_window_key_cb,
             .close = reims_graphics_window_close_cb,
             .scroll = reims_graphics_window_scroll_cb,
+            .resume = reims_graphics_window_resume_cb,
         };
         window_configs[i] = (RvgWindowConfig) {
             .struct_size = sizeof(window_configs[i]),
@@ -3364,6 +3674,11 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     config.display_count = s->displays;
     /* Which displays are plugged in, where they have a connected state. */
     config.connected_displays = s->connected;
+    /*
+     * With an incoming migration, a VM's saved state among them, the device
+     * takes nothing of the GPU before its load has the guest's memory again.
+     */
+    config.loads_snapshot = runstate_check(RUN_STATE_INMIGRATE);
     if (window) {
         config.window = &window_configs[0];
         config.display_windows = s->displays > 1 ? display_windows : NULL;
@@ -3456,6 +3771,10 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     if (s->pool_length) {
         qatomic_set(&s->prefault, reims_graphics_prefault_get());
     }
+    if (s->prefault && !reims_graphics_pci_ram_hooked) {
+        reims_graphics_pci_ram_hooked = true;
+        qemu_add_machine_init_done_notifier(&reims_graphics_pci_ram_notifier);
+    }
 
     if (msix_init(dev, RVG_GRAPHICS_MSIX_VECTORS, &s->bar0,
                   RVG_GRAPHICS_PCI_BAR_REGISTERS, RVG_GRAPHICS_MSIX_OFFSET,
@@ -3473,7 +3792,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
             goto fail;
         }
         s->irqfd_made = true;
-    } else if (whpx_enabled() && whpx_irqchip_in_kernel()) {
+    } else if ((whpx_enabled() && whpx_irqchip_in_kernel()) ||
+               (hvf_enabled() && hvf_irqchip_in_kernel())) {
         qemu_mutex_init(&s->msi_lock);
         s->msi_direct_made = true;
     }
@@ -3554,7 +3874,11 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     }
     s->vm_state = qemu_add_vm_change_state_handler(
         reims_graphics_pci_vm_state_change, s);
+    s->host_wake.notify = reims_graphics_pci_host_woke;
+    qemu_add_host_wake_notifier(&s->host_wake);
     migration_add_notifier(&s->mig_notifier, reims_graphics_pci_mig_notify);
+    s->precopy_notifier.notify = reims_graphics_pci_precopy_notify;
+    precopy_add_notifier(&s->precopy_notifier);
     s->mig_notifier_added = true;
     return;
 
@@ -3610,7 +3934,7 @@ static void reims_graphics_pci_finalize(Object *obj)
         qemu_bh_delete(s->pool_bh);
     }
     g_ptr_array_free(s->pool_pieces, true);
-    qemu_mutex_destroy(&s->pool_lock);
+    reims_pool_asks_destroy(&s->pool_asks);
     if (s->watch_bh) {
         qemu_bh_delete(s->watch_bh);
     }
@@ -3641,9 +3965,12 @@ static void reims_graphics_pci_class_init(ObjectClass *klass, const void *data)
                               &bool_type_info,
                               reims_graphics_display_changes_get, NULL, NULL,
                               NULL);
-    object_class_property_add(klass, "x-pool-grow", "uint64",
-                              &uint64_type_info, NULL,
-                              reims_graphics_pool_grow_set, NULL, NULL);
+    object_class_property_add(klass, "cursor-display", "uint32",
+                              &uint32_type_info,
+                              reims_graphics_cursor_display_get,
+                              reims_graphics_cursor_display_set, NULL, NULL);
+    object_class_property_add_str(klass, "snapshot-refusal",
+                                  reims_graphics_snapshot_refusal_get, NULL);
     object_class_property_add(klass, "x-write-counts", "bool",
                               &bool_type_info, NULL,
                               reims_graphics_write_counts_set, NULL, NULL);

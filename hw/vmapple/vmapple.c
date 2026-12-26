@@ -74,7 +74,6 @@ struct VMAppleMachineState {
     MemoryRegion fw_mr;
     MemoryRegion ecam_alias;
     uint64_t uuid;
-    char *tablet;
     /* The room past RAM (vmapple_pool_room) */
     uint64_t pool_room_base;
     uint64_t pool_room_size;
@@ -473,9 +472,11 @@ static void create_pcie(VMAppleMachineState *vms)
         usb_bus = USB_BUS(object_resolve_type_unambiguous(TYPE_USB_BUS,
                                                           &error_fatal));
         usb_create_simple(usb_bus, "usb-kbd");
-        /* The user names the tablet, which may not realize on its own. */
-        usb_realize_and_unref(USB_DEVICE(qdev_new(vms->tablet)), usb_bus,
-                              &error_fatal);
+        /*
+         * macOS drives Virtualization.framework's USB tablet with its own
+         * driver, which takes smooth scrolling.
+         */
+        usb_create_simple(usb_bus, "usb-vmapple-tablet");
     }
 }
 
@@ -591,9 +592,10 @@ static void mach_vmapple_init(MachineState *machine)
         }
 
         /*
-         * macOS's device tree gives every CPU a 24 MHz timebase, the
-         * frequency of Apple silicon's system counter, which HVF passes
-         * through to the guest. Run TCG's counter at that frequency too.
+         * Run TCG's counter at 24 MHz, the frequency of Apple silicon's
+         * system counter, which HVF passes through to the guest. The device
+         * tree's timebase must match it: Ambrosia before 0.1.4 always gives
+         * 24 MHz, and later ones give the counter's own frequency.
          */
         if (tcg_enabled()) {
             object_property_set_uint(cpu, "cntfrq", 24 * 1000 * 1000,
@@ -606,13 +608,17 @@ static void mach_vmapple_init(MachineState *machine)
          * 0xC1000006. Hypervisor.framework answers them itself, without an
          * exit to QEMU, and under TCG QEMU's PSCI code answers them; both
          * answer that they are not supported, and program no key: the
-         * guest runs on the keys each CPU holds. The boot firmware sets
-         * them on the boot CPU only, so start each CPU the guest powers on
-         * with the keys of the CPU that powers it on, and all CPUs share
-         * them.
+         * guest runs on the keys each CPU holds, which all CPUs must share.
+         * Ambrosia 0.1.4 and later has each CPU set the boot CPU's keys at
+         * the kernel's reset vector. Older firmware sets them on the boot
+         * CPU only and needs cpu-on-copies-pauth-keys=on, which starts each
+         * CPU the guest powers on with the keys of the CPU that powers it
+         * on. KVM keeps the copy: no boot under KVM has run without it.
          */
-        object_property_set_bool(cpu, "cpu-on-copies-pauth-keys", true,
-                                 &error_fatal);
+        if (kvm_enabled()) {
+            object_property_set_bool(cpu, "cpu-on-copies-pauth-keys", true,
+                                     &error_fatal);
+        }
 
         /* Secondary CPUs start in PSCI powered-down state */
         if (n > 0) {
@@ -746,10 +752,12 @@ static GlobalProperty vmapple_compat_defaults[] = {
     { "virtio-sound-pci", "x-ascending-capabilities", "on" },
     /*
      * macOS's virtio-net driver can miss the completion of its first control
-     * command, which QEMU gives before the driver waits for it, and the
-     * interface then never comes up. Offer no control queue, nor the
-     * features that need one. The device stays promiscuous, as it resets,
-     * and passes the guest every frame its backend delivers.
+     * command, and the interface then never comes up. The control queue has
+     * 64 entries, and in a queue that small the driver can look for the
+     * completions at another address than it gave the device
+     * (VIRTIO_SND_QUEUE_SIZE). Offer no control queue, nor the features that
+     * need one. The device stays promiscuous, as it resets, and passes the
+     * guest every frame its backend delivers.
      */
     { TYPE_VIRTIO_NET, "ctrl_vq", "off" },
     { TYPE_VIRTIO_NET, "ctrl_rx", "off" },
@@ -768,28 +776,14 @@ static GlobalProperty vmapple_compat_defaults[] = {
      * what the host gives.
      */
     { ARM_CPU_TYPE_NAME("max"), "sme", "off", .optional = true },
+    /*
+     * Under KVM, a stopped VM's counter runs on, as under HVF: macOS counts
+     * its wall clock by it, and sets it from no other clock for minutes, so it
+     * would stay behind by the stop. Other accelerators' CPUs have no such
+     * property.
+     */
+    { TYPE_ARM_CPU, "kvm-no-adjvtime", "on", .optional = true },
 };
-
-static char *vmapple_get_tablet(Object *obj, Error **errp)
-{
-    VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
-
-    return g_strdup(vms->tablet);
-}
-
-static void vmapple_set_tablet(Object *obj, const char *value, Error **errp)
-{
-    VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
-    ObjectClass *oc = object_class_by_name(value);
-
-    if (!oc || object_class_is_abstract(oc) ||
-        !object_class_dynamic_cast(oc, TYPE_USB_DEVICE)) {
-        error_setg(errp, "tablet: '%s' is not a USB device", value);
-        return;
-    }
-    g_free(vms->tablet);
-    vms->tablet = g_strdup(value);
-}
 
 static void vmapple_machine_class_init(ObjectClass *oc, const void *data)
 {
@@ -813,14 +807,6 @@ static void vmapple_machine_class_init(ObjectClass *oc, const void *data)
 
     compat_props_add(mc->compat_props, vmapple_compat_defaults,
                      G_N_ELEMENTS(vmapple_compat_defaults));
-
-    object_class_property_add_str(oc, "tablet", vmapple_get_tablet,
-                                  vmapple_set_tablet);
-    object_class_property_set_description(oc, "tablet",
-                                          "The USB pointing device: "
-                                          "usb-vmapple-tablet (default), "
-                                          "or another USB device such as "
-                                          "usb-tablet");
 }
 
 static void vmapple_instance_init(Object *obj)
@@ -828,11 +814,6 @@ static void vmapple_instance_init(Object *obj)
     VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
 
     vms->irqmap = irqmap;
-    /*
-     * macOS drives Virtualization.framework's USB tablet with its own
-     * driver, which takes smooth scrolling.
-     */
-    vms->tablet = g_strdup("usb-vmapple-tablet");
 
     object_property_add_uint64_ptr(obj, "uuid", &vms->uuid,
                                    OBJ_PROP_FLAG_READWRITE);
@@ -849,20 +830,12 @@ static void vmapple_instance_init(Object *obj)
                                     "device's pool, 0 for none (read-only)");
 }
 
-static void vmapple_instance_finalize(Object *obj)
-{
-    VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
-
-    g_free(vms->tablet);
-}
-
 static const TypeInfo vmapple_machine_info = {
     .name          = TYPE_VMAPPLE_MACHINE,
     .parent        = TYPE_MACHINE,
     .instance_size = sizeof(VMAppleMachineState),
     .class_init    = vmapple_machine_class_init,
     .instance_init = vmapple_instance_init,
-    .instance_finalize = vmapple_instance_finalize,
 };
 
 static void machvmapple_machine_init(void)

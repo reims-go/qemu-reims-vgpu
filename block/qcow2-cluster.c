@@ -788,10 +788,15 @@ get_cluster_table(BlockDriverState *bs, uint64_t offset,
             return ret;
         }
 
-        /* Then decrease the refcount of the old table */
+        /*
+         * Then decrease the refcount of the old table, which an internal
+         * snapshot still holds, as that of a replaced cluster: later, as an
+         * L2 table and a refcount block that wait for each other cost a flush
+         * with s->lock held. l2_allocate() has written the L1 entry that no
+         * longer refers to it, and flushed that.
+         */
         if (l2_offset) {
-            qcow2_free_clusters(bs, l2_offset, s->l2_size * l2_entry_size(s),
-                                QCOW2_DISCARD_OTHER);
+            g_array_append_val(s->replaced, l2_offset);
         }
 
         /* Get the offset of the newly-allocated l2 table */
@@ -1112,8 +1117,9 @@ int coroutine_fn qcow2_alloc_cluster_link_l2(BlockDriverState *bs,
      */
     if (!m->keep_old_clusters && j != 0) {
         for (i = 0; i < j; i++) {
-            qcow2_free_any_cluster(bs, old_cluster[i], QCOW2_DISCARD_NEVER);
+            qcow2_free_replaced_cluster(bs, old_cluster[i]);
         }
+        qcow2_limit_replaced_clusters(bs);
     }
 
     ret = 0;
@@ -1817,6 +1823,7 @@ int coroutine_fn qcow2_alloc_host_offset(BlockDriverState *bs, uint64_t offset,
     uint64_t start, remaining;
     uint64_t cluster_offset;
     uint64_t cur_bytes;
+    bool flushed = false;
     int ret;
 
     trace_qcow2_alloc_clusters_offset(qemu_coroutine_self(), offset, *bytes);
@@ -1900,7 +1907,30 @@ again:
         /*
          * 3. If the request still hasn't completed, allocate new clusters,
          *    considering any cluster_offset of steps 1c or 2.
+         *
+         *    Where they need a new refcount block, alloc_refcount_block()
+         *    flushes the image's file: all that the guest wrote and did not
+         *    flush reaches the disk while every other request waits for
+         *    s->lock. Flush the file once before that with s->lock dropped,
+         *    so that little is left for the flushes under the lock, and start
+         *    over. With an l2meta gathered already, let the caller handle the
+         *    rest in its next loop iteration, as for dependencies.
          */
+        if (!flushed && !has_data_file(bs) &&
+            !qcow2_has_refcount_block(bs, MIN(s->l2_slice_size,
+                size_to_clusters(s, offset_into_cluster(s, start) +
+                                    cur_bytes)))) {
+            if (*m) {
+                break;
+            }
+            ret = qcow2_co_flush_before_alloc(bs);
+            if (ret < 0) {
+                return ret;
+            }
+            flushed = true;
+            goto again;
+        }
+
         ret = handle_alloc(bs, start, &cluster_offset, &cur_bytes, m);
         if (ret < 0) {
             return ret;
@@ -2015,6 +2045,7 @@ discard_in_l2_slice(BlockDriverState *bs, uint64_t offset, uint64_t nb_clusters,
     }
 
     qcow2_cache_put(s->l2_table_cache, (void **) &l2_slice);
+    qcow2_limit_replaced_clusters(bs);
 
     return nb_clusters;
 }
@@ -2138,6 +2169,7 @@ zero_in_l2_slice(BlockDriverState *bs, uint64_t offset,
     }
 
     qcow2_cache_put(s->l2_table_cache, (void **) &l2_slice);
+    qcow2_limit_replaced_clusters(bs);
 
     return nb_clusters;
 }

@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+# group: rw quick migration
+#
+# A guest's deallocations on an NVMe disk free the image's clusters, before
+# the VM is saved and after another QEMU loaded it.
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+import struct
+import time
+
+import iotests
+from iotests import imgfmt, log, qemu_img_create, qemu_img_map, qemu_io
+from nvme_disk import DATA, SLOT, Queue, poke, start_disk
+
+iotests.script_initialize(supported_fmts=['qcow2'],
+                          supported_protocols=['file'],
+                          supported_platforms=['linux'])
+
+if iotests.qemu_default_machine != 'pc':
+    iotests.notrun('the disk is found as the pc machine lays it out')
+
+MIB = 1024 * 1024
+DATASET_MANAGEMENT = 0x09
+
+
+def deallocate(vm: iotests.VM, queue: Queue, offset: int, size: int) -> None:
+    poke(vm, DATA, struct.pack('<IIQ', 0, size // 512, offset // 512))
+    queue.run(vm, DATASET_MANAGEMENT, nsid=1, prp1=DATA, cdw11=4)
+
+
+def migrated(vm: iotests.VM, runstate: str) -> None:
+    for _ in range(3000):
+        state = vm.cmd('query-migrate').get('status')
+        assert state not in ('failed', 'cancelled'), state
+        if state == 'completed' and \
+           vm.cmd('query-status')['status'] == runstate:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f'the migration did not reach {runstate}')
+
+
+def new_vm(name: str, disk: str) -> iotests.VM:
+    vm = iotests.VM(name)
+    vm.add_drive(disk, 'discard=unmap', interface='none')
+    vm.add_device(f'nvme,drive=drive0,serial=nvme0,addr={SLOT:#x}')
+    return vm
+
+
+with iotests.FilePath('disk') as disk_path, \
+     iotests.FilePath('state') as state_path, \
+     new_vm('source', disk_path) as vm_a, \
+     new_vm('target', disk_path) as vm_b:
+
+    qemu_img_create('-f', imgfmt, disk_path, '12M')
+    qemu_io('-c', 'write -P 1 0 12M', disk_path)
+
+    vm_a.launch()
+    disk_queue = start_disk(vm_a)
+    deallocate(vm_a, disk_queue, 0, 4 * MIB)
+
+    vm_a.cmd('migrate', uri=f'file:{state_path}')
+    migrated(vm_a, 'postmigrate')
+    vm_a.shutdown()
+
+    vm_b.add_incoming('defer')
+    vm_b.launch()
+    vm_b.cmd('migrate-incoming', uri=f'file:{state_path}')
+    migrated(vm_b, 'running')
+    deallocate(vm_b, disk_queue, 4 * MIB, 4 * MIB)
+    vm_b.shutdown()
+
+    log('What the image holds of each 4 MiB:')
+    for part, when in enumerate(('deallocated before the save',
+                                 'deallocated after the load',
+                                 'never deallocated')):
+        held = sum(min(e['start'] + e['length'], (part + 1) * 4 * MIB) -
+                   max(e['start'], part * 4 * MIB)
+                   for e in qemu_img_map(disk_path)
+                   if e['data'] and e['start'] < (part + 1) * 4 * MIB and
+                   e['start'] + e['length'] > part * 4 * MIB)
+        log(f'{when}: {held // 1024} KiB')

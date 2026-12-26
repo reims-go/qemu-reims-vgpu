@@ -532,7 +532,7 @@ void qemu_put_buffer(QEMUFile *f, const uint8_t *buf, size_t size)
 }
 
 void qemu_put_buffer_at(QEMUFile *f, const uint8_t *buf, size_t buflen,
-                        int64_t pos)
+                        off_t pos)
 {
     Error *err = NULL;
 
@@ -550,7 +550,7 @@ void qemu_put_buffer_at(QEMUFile *f, const uint8_t *buf, size_t buflen,
 }
 
 
-size_t qemu_get_buffer_at(QEMUFile *f, uint8_t *buf, size_t buflen, int64_t pos,
+size_t qemu_get_buffer_at(QEMUFile *f, uint8_t *buf, size_t buflen, off_t pos,
                           Error **errp)
 {
     if (f->last_error) {
@@ -566,10 +566,10 @@ size_t qemu_get_buffer_at(QEMUFile *f, uint8_t *buf, size_t buflen, int64_t pos,
     return buflen;
 }
 
-void qemu_set_offset(QEMUFile *f, int64_t off, int whence)
+void qemu_set_offset(QEMUFile *f, off_t off, int whence)
 {
     Error *err = NULL;
-    int64_t ret;
+    off_t ret;
 
     if (qemu_file_is_writable(f)) {
         qemu_fflush(f);
@@ -580,20 +580,20 @@ void qemu_set_offset(QEMUFile *f, int64_t off, int whence)
     }
 
     ret = qio_channel_io_seek(f->ioc, off, whence, &err);
-    if (ret == (int64_t)-1) {
+    if (ret == (off_t)-1) {
         qemu_file_set_error_obj(f, -EIO, err);
     }
 }
 
-int64_t qemu_get_offset(QEMUFile *f)
+off_t qemu_get_offset(QEMUFile *f)
 {
     Error *err = NULL;
-    int64_t ret;
+    off_t ret;
 
     qemu_fflush(f);
 
     ret = qio_channel_io_seek(f->ioc, 0, SEEK_CUR, &err);
-    if (ret == (int64_t)-1) {
+    if (ret == (off_t)-1) {
         qemu_file_set_error_obj(f, -EIO, err);
     }
     return ret;

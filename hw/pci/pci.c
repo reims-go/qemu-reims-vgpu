@@ -321,6 +321,7 @@ static const TypeInfo pci_bus_info = {
     .instance_size = sizeof(PCIBus),
     .class_size = sizeof(PCIBusClass),
     .class_init = pci_bus_class_init,
+    .secure = true,
     .interfaces = (const InterfaceInfo[]) {
         { TYPE_FW_CFG_DATA_GENERATOR_INTERFACE },
         { }
@@ -335,11 +336,13 @@ static const TypeInfo cxl_interface_info = {
 static const TypeInfo pcie_interface_info = {
     .name          = INTERFACE_PCIE_DEVICE,
     .parent        = TYPE_INTERFACE,
+    .secure        = true,
 };
 
 static const TypeInfo conventional_pci_interface_info = {
     .name          = INTERFACE_CONVENTIONAL_PCI_DEVICE,
     .parent        = TYPE_INTERFACE,
+    .secure        = true,
 };
 
 static void pcie_bus_class_init(ObjectClass *klass, const void *data)
@@ -353,6 +356,7 @@ static const TypeInfo pcie_bus_info = {
     .name = TYPE_PCIE_BUS,
     .parent = TYPE_PCI_BUS,
     .class_init = pcie_bus_class_init,
+    .secure = true,
 };
 
 static const TypeInfo cxl_bus_info = {
@@ -574,10 +578,6 @@ static void pci_do_device_reset(PCIDevice *dev)
         return;
     }
 
-    if (dev->msix_route_update) {
-        dev->msix_route_update(dev, true);
-    }
-
     pci_device_deassert_intx(dev);
     assert(dev->irq_state == 0);
 
@@ -604,9 +604,6 @@ static void pci_do_device_reset(PCIDevice *dev)
     msi_reset(dev);
     msix_reset(dev);
     pcie_sriov_pf_reset(dev);
-    if (dev->msix_route_update) {
-        dev->msix_route_update(dev, false);
-    }
 }
 
 /*
@@ -2755,6 +2752,32 @@ void pci_del_capability(PCIDevice *pdev, uint8_t cap_id, uint8_t size)
         pdev->config[PCI_STATUS] &= ~PCI_STATUS_CAP_LIST;
 }
 
+/*
+ * Link the device's capabilities in address order, each with its contents and
+ * at its offset. The virtio PCI transport of macOS 27 goes round PCI_CFG and
+ * NOTIFY for ever on a list whose links go down in address, as
+ * pci_add_capability() leaves it.
+ */
+void pci_link_capabilities_ascending(PCIDevice *pdev)
+{
+    uint8_t *config = pdev->config;
+    bool capabilities[PCI_CONFIG_SPACE_SIZE] = { false };
+    unsigned offset, previous = PCI_CAPABILITY_LIST;
+
+    for (offset = config[PCI_CAPABILITY_LIST]; offset;
+         offset = config[offset + PCI_CAP_LIST_NEXT]) {
+        capabilities[offset] = true;
+    }
+    for (offset = PCI_CONFIG_HEADER_SIZE; offset < PCI_CONFIG_SPACE_SIZE;
+         offset++) {
+        if (capabilities[offset]) {
+            config[previous] = offset;
+            previous = offset + PCI_CAP_LIST_NEXT;
+        }
+    }
+    config[previous] = 0;
+}
+
 uint8_t pci_find_capability(PCIDevice *pdev, uint8_t cap_id)
 {
     return pci_find_capability_list(pdev, cap_id, NULL);
@@ -3480,18 +3503,12 @@ void pci_set_enabled(PCIDevice *d, bool state)
         return;
     }
 
-    if (d->msix_route_update) {
-        d->msix_route_update(d, true);
-    }
     d->enabled = state;
     pci_update_mappings(d);
     pci_set_master(d, (pci_get_word(d->config + PCI_COMMAND)
                       & PCI_COMMAND_MASTER) && d->enabled);
     if (qdev_is_realized(&d->qdev)) {
         pci_device_reset(d);
-    }
-    if (d->msix_route_update) {
-        d->msix_route_update(d, false);
     }
 }
 

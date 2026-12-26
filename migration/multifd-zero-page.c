@@ -24,12 +24,24 @@ static bool multifd_zero_page_enabled(void)
     return migrate_zero_page_detection() == ZERO_PAGE_DETECTION_MULTIFD;
 }
 
+static void swap_page_offset(ram_addr_t *pages_offset, int a, int b)
+{
+    ram_addr_t temp;
+
+    if (a == b) {
+        return;
+    }
+
+    temp = pages_offset[a];
+    pages_offset[a] = pages_offset[b];
+    pages_offset[b] = temp;
+}
+
 /**
  * multifd_send_zero_page_detect: Perform zero page detection on all pages.
  *
- * Partitions normal pages before zero pages in p->pages->offset while
- * preserving ascending offset order so mapped-ram file writes coalesce cleanly,
- * and updates p->pages->normal_num.
+ * Sorts normal pages before zero pages in p->pages->offset and updates
+ * p->pages->normal_num.
  *
  * @param p A pointer to the send params.
  */
@@ -37,40 +49,32 @@ void multifd_send_zero_page_detect(MultiFDSendParams *p)
 {
     MultiFDPages_t *pages = &p->data->u.ram;
     RAMBlock *rb = pages->block;
-    size_t page_size = multifd_ram_page_size();
-    uint32_t normal_num = 0;
-    uint32_t zero_num = 0;
-    ram_addr_t stack_zero[128];
-    g_autofree ram_addr_t *heap_zero = NULL;
-    ram_addr_t *zero_offsets = stack_zero;
+    int i = 0;
+    int j = pages->num - 1;
 
     if (!multifd_zero_page_enabled()) {
         pages->normal_num = pages->num;
         goto out;
     }
 
-    if (pages->num > ARRAY_SIZE(stack_zero)) {
-        heap_zero = g_new(ram_addr_t, pages->num);
-        zero_offsets = heap_zero;
-    }
-
-    for (uint32_t i = 0; i < pages->num; i++) {
+    /*
+     * Sort the page offset array by moving all normal pages to
+     * the left and all zero pages to the right of the array.
+     */
+    while (i <= j) {
         uint64_t offset = pages->offset[i];
 
-        if (!buffer_is_zero(rb->host + offset, page_size)) {
-            pages->offset[normal_num++] = offset;
-        } else {
-            zero_offsets[zero_num++] = offset;
-            ram_release_page(rb->idstr, offset);
+        if (!buffer_is_zero(rb->host + offset, multifd_ram_page_size())) {
+            i++;
+            continue;
         }
+
+        swap_page_offset(pages->offset, i, j);
+        ram_release_page(rb->idstr, offset);
+        j--;
     }
 
-    if (zero_num > 0) {
-        memcpy(&pages->offset[normal_num], zero_offsets,
-               zero_num * sizeof(ram_addr_t));
-    }
-
-    pages->normal_num = normal_num;
+    pages->normal_num = i;
 
 out:
     qatomic_add(&mig_stats.normal_pages, pages->normal_num);

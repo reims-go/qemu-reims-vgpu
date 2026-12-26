@@ -64,7 +64,6 @@
 #include "system/runstate.h"
 #include "system/system.h"
 #include "system/xen.h"
-#include "system/whpx.h"
 #include "migration/colo.h"
 #include "qemu/bitmap.h"
 #include "net/announce.h"
@@ -3315,12 +3314,6 @@ bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
     }
 
     if (migration_is_blocked(errp)) {
-        return false;
-    }
-
-    if (whpx_enabled()) {
-        error_setg(errp,
-                   "WHPX: internal VM snapshots are not supported; use stopped-VM file migration");
         return false;
     }
 

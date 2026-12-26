@@ -133,7 +133,7 @@ struct MultiFDRecvData {
     void *opaque;
     size_t size;
     /* for preadv */
-    int64_t file_offset;
+    off_t file_offset;
 };
 
 typedef struct {

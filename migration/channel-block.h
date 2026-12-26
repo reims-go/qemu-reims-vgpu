@@ -39,7 +39,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(QIOChannelBlock, QIO_CHANNEL_BLOCK)
 struct QIOChannelBlock {
     QIOChannel parent;
     BlockDriverState *bs;
-    int64_t offset;
+    off_t offset;
 };
 
 
