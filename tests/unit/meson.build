@@ -82,6 +82,10 @@ tests = {
   'test-envlist': [],
 }
 
+if host_os == 'windows'
+  tests += {'test-win32-fdset': []}
+endif
+
 # all code tested by test-prealloc-collapse is Linux's, in util/oslib-posix.c
 if host_os == 'linux'
   tests += {'test-prealloc-collapse': []}

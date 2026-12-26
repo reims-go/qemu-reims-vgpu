@@ -36,6 +36,10 @@
 #include "qemu/queue.h"
 #include "qom/object.h"
 
+#ifdef _WIN32
+#include "qemu/win32-fdset.h"
+#endif
+
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
@@ -188,7 +192,9 @@ void qemu_notify_event(void)
     qemu_bh_schedule(qemu_notify_bh);
 }
 
+#ifndef _WIN32
 static GArray *gpollfds;
+#endif
 
 int qemu_init_main_loop(Error **errp)
 {
@@ -208,7 +214,9 @@ int qemu_init_main_loop(Error **errp)
     }
     qemu_set_current_aio_context(qemu_aio_context);
     qemu_notify_bh = qemu_bh_new(notify_event_cb, NULL);
+#ifndef _WIN32
     gpollfds = g_array_new(FALSE, FALSE, sizeof(GPollFD));
+#endif
     src = aio_get_g_source(qemu_aio_context);
     g_source_set_name(src, "aio-context");
     g_source_attach(src, NULL);
@@ -281,9 +289,8 @@ static void main_loop_register_types(void)
 
 type_init(main_loop_register_types)
 
-static int max_priority;
-
 #ifndef _WIN32
+static int max_priority;
 static int glib_pollfds_idx;
 static int glib_n_poll_fds;
 
@@ -445,68 +452,105 @@ void qemu_del_wait_object(HANDLE handle, WaitObjectFunc *func, void *opaque)
     }
 }
 
-static int pollfds_fill(GArray *pollfds, fd_set *rfds, fd_set *wfds,
-                        fd_set *xfds)
+static bool pollfds_fill(GArray *pollfds, QemuWin32FdSet *rfds,
+                         QemuWin32FdSet *wfds, QemuWin32FdSet *xfds)
 {
-    int nfds = -1;
+    bool have_sockets = false;
     int i;
 
     for (i = 0; i < pollfds->len; i++) {
         GPollFD *pfd = &g_array_index(pollfds, GPollFD, i);
-        int fd = pfd->fd;
+        SOCKET fd = pfd->fd;
         int events = pfd->events;
         if (events & G_IO_IN) {
-            FD_SET(fd, rfds);
-            nfds = MAX(nfds, fd);
+            qemu_win32_fdset_add(rfds, fd);
+            have_sockets = true;
         }
         if (events & G_IO_OUT) {
-            FD_SET(fd, wfds);
-            nfds = MAX(nfds, fd);
+            qemu_win32_fdset_add(wfds, fd);
+            have_sockets = true;
         }
         if (events & G_IO_PRI) {
-            FD_SET(fd, xfds);
-            nfds = MAX(nfds, fd);
+            qemu_win32_fdset_add(xfds, fd);
+            have_sockets = true;
         }
     }
-    return nfds;
+    return have_sockets;
 }
 
-static void pollfds_poll(GArray *pollfds, int nfds, fd_set *rfds,
-                         fd_set *wfds, fd_set *xfds)
+static void pollfds_poll(GArray *pollfds, QemuWin32FdSet *rfds,
+                         QemuWin32FdSet *wfds, QemuWin32FdSet *xfds)
 {
     int i;
 
     for (i = 0; i < pollfds->len; i++) {
         GPollFD *pfd = &g_array_index(pollfds, GPollFD, i);
-        int fd = pfd->fd;
+        SOCKET fd = pfd->fd;
         int revents = 0;
 
-        if (FD_ISSET(fd, rfds)) {
+        if (qemu_win32_fdset_contains(rfds, fd)) {
             revents |= G_IO_IN;
         }
-        if (FD_ISSET(fd, wfds)) {
+        if (qemu_win32_fdset_contains(wfds, fd)) {
             revents |= G_IO_OUT;
         }
-        if (FD_ISSET(fd, xfds)) {
+        if (qemu_win32_fdset_contains(xfds, fd)) {
             revents |= G_IO_PRI;
         }
         pfd->revents = revents & pfd->events;
     }
 }
 
-static int os_host_main_loop_wait(int64_t timeout)
+typedef struct Win32PollState {
+    GArray *pollfds;
+    guint capacity;
+    QemuWin32FdSet *rfds, *wfds, *xfds;
+    struct Win32PollState *next;
+} Win32PollState;
+
+static Win32PollState *win32_poll_free;
+
+static int pollfds_select(Win32PollState *poll)
+{
+    static struct timeval tv0;
+
+    if (!poll->pollfds->len) {
+        return 0;
+    }
+    if (poll->capacity < poll->pollfds->len) {
+        size_t count = (size_t)poll->pollfds->len + 1;
+
+        poll->rfds = g_realloc_n(poll->rfds, count, sizeof(SOCKET));
+        poll->wfds = g_realloc_n(poll->wfds, count, sizeof(SOCKET));
+        poll->xfds = g_realloc_n(poll->xfds, count, sizeof(SOCKET));
+        poll->capacity = poll->pollfds->len;
+    }
+    poll->rfds->fd_count = 0;
+    poll->wfds->fd_count = 0;
+    poll->xfds->fd_count = 0;
+    if (!pollfds_fill(poll->pollfds, poll->rfds, poll->wfds, poll->xfds)) {
+        return 0;
+    }
+
+    int ret = select(0, qemu_win32_fdset_native(poll->rfds),
+                     qemu_win32_fdset_native(poll->wfds),
+                     qemu_win32_fdset_native(poll->xfds), &tv0);
+    if (ret > 0) {
+        pollfds_poll(poll->pollfds, poll->rfds, poll->wfds, poll->xfds);
+    }
+    return ret;
+}
+
+static int os_host_main_loop_wait(int64_t timeout, Win32PollState *poll)
 {
     GMainContext *context = g_main_context_default();
     GPollFD poll_fds[1024 * 2]; /* this is probably overkill */
-    int select_ret = 0;
-    int g_poll_ret, ret, i, n_poll_fds;
+    int select_ret;
+    int g_poll_ret, ret, i, n_poll_fds, max_priority;
     PollingEntry *pe;
     WaitObjects *w = &wait_objects;
     gint poll_timeout;
     int64_t poll_timeout_ns;
-    static struct timeval tv0;
-    fd_set rfds, wfds, xfds;
-    int nfds;
 
     g_main_context_acquire(context);
 
@@ -520,18 +564,9 @@ static int os_host_main_loop_wait(int64_t timeout)
         return ret;
     }
 
-    FD_ZERO(&rfds);
-    FD_ZERO(&wfds);
-    FD_ZERO(&xfds);
-    nfds = pollfds_fill(gpollfds, &rfds, &wfds, &xfds);
-    if (nfds >= 0) {
-        select_ret = select(nfds + 1, &rfds, &wfds, &xfds, &tv0);
-        if (select_ret != 0) {
-            timeout = 0;
-        }
-        if (select_ret > 0) {
-            pollfds_poll(gpollfds, nfds, &rfds, &wfds, &xfds);
-        }
+    select_ret = pollfds_select(poll);
+    if (select_ret != 0) {
+        timeout = 0;
     }
 
     g_main_context_prepare(context, &max_priority);
@@ -597,10 +632,27 @@ void main_loop_poll_remove_notifier(Notifier *notify)
 
 void main_loop_wait(int nonblocking)
 {
+    static uint64_t fill_gen;
+#ifdef _WIN32
+    /* Keep the poll array checked out through all callbacks that use it. */
+    Win32PollState *poll = win32_poll_free;
+
+    if (poll) {
+        win32_poll_free = poll->next;
+    } else {
+        poll = g_new0(Win32PollState, 1);
+        poll->pollfds = g_array_new(FALSE, FALSE, sizeof(GPollFD));
+    }
+#endif
+
     MainLoopPoll mlpoll = {
         .state = MAIN_LOOP_POLL_FILL,
         .timeout = UINT32_MAX,
+#ifdef _WIN32
+        .pollfds = poll->pollfds,
+#else
         .pollfds = gpollfds,
+#endif
     };
     int ret;
     int64_t timeout_ns;
@@ -610,7 +662,8 @@ void main_loop_wait(int nonblocking)
     }
 
     /* poll any events */
-    g_array_set_size(gpollfds, 0); /* reset for new iteration */
+    g_array_set_size(mlpoll.pollfds, 0);
+    uint64_t my_gen = ++fill_gen;
     /* XXX: separate device handlers from system ones */
     notifier_list_notify(&main_loop_poll_notifiers, &mlpoll);
 
@@ -624,9 +677,20 @@ void main_loop_wait(int nonblocking)
                                       timerlistgroup_deadline_ns(
                                           &main_loop_tlg));
 
+#ifdef _WIN32
+    ret = os_host_main_loop_wait(timeout_ns, poll);
+#else
     ret = os_host_main_loop_wait(timeout_ns);
-    mlpoll.state = ret < 0 ? MAIN_LOOP_POLL_ERR : MAIN_LOOP_POLL_OK;
-    notifier_list_notify(&main_loop_poll_notifiers, &mlpoll);
+#endif
+    /* A nested fill can replace libslirp's pollfd indices. */
+    if (fill_gen == my_gen) {
+        mlpoll.state = ret < 0 ? MAIN_LOOP_POLL_ERR : MAIN_LOOP_POLL_OK;
+        notifier_list_notify(&main_loop_poll_notifiers, &mlpoll);
+    }
+#ifdef _WIN32
+    poll->next = win32_poll_free;
+    win32_poll_free = poll;
+#endif
 
     if (icount_enabled()) {
         /*
