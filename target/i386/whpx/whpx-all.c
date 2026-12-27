@@ -560,6 +560,38 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
         }
     }
 
+    /* Reset fixed and variable MTRRs so OVMF does not assert on warm boot. */
+    if (level == WHPX_LEVEL_RESET_STATE &&
+        (env->features[FEAT_1_EDX] & CPUID_MTRR)) {
+        WHV_REGISTER_NAME cap_name = WHvX64RegisterMsrMtrrCap;
+        WHV_REGISTER_VALUE cap = {0};
+        WHV_REGISTER_NAME mtrr_names[1 + 11 + 2 * 16];
+        WHV_REGISTER_VALUE mtrr_values[ARRAY_SIZE(mtrr_names)] = {0};
+        unsigned count = 0;
+
+        hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
+            whpx->partition, cpu->cpu_index, &cap_name, 1, &cap);
+        if (SUCCEEDED(hr) && (cap.Reg64 & 0xff) <= 16) {
+            mtrr_names[count++] = WHvX64RegisterMsrMtrrDefType;
+            if (cap.Reg64 & MSR_MTRRcap_FIXRANGE_SUPPORT) {
+                for (unsigned m = 0; m < 11; m++) {
+                    mtrr_names[count++] = WHvX64RegisterMsrMtrrFix64k00000 + m;
+                }
+            }
+            for (unsigned m = 0; m < (cap.Reg64 & 0xff); m++) {
+                mtrr_names[count++] = WHvX64RegisterMsrMtrrPhysBase0 + m;
+                mtrr_names[count++] = WHvX64RegisterMsrMtrrPhysMask0 + m;
+            }
+            hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+                whpx->partition, cpu->cpu_index, mtrr_names, count,
+                mtrr_values);
+            if (FAILED(hr)) {
+                error_report("WHPX: failed to reset cpu%u MTRRs, hr=%08lx",
+                             cpu->cpu_index, hr);
+            }
+        }
+    }
+
     /* Reset hypervisor-owned TSC deadline, where Hyper-V has the register. */
     if (level == WHPX_LEVEL_RESET_STATE && !whpx->tsc_deadline_refused) {
         WHV_REGISTER_VALUE tsc_deadline = {};
@@ -1652,41 +1684,83 @@ static bool whpx_sysenter_msr(CPUState *cs, uint32_t msr, uint64_t **slot,
     }
 }
 
+static bool whpx_access_msr(CPUState *cs, uint32_t msr, bool write,
+                            uint64_t *value)
+{
+    X86CPU *cpu = X86_CPU(cs);
+    CPUX86State *env = &cpu->env;
+    uint64_t *slot;
+    WHV_REGISTER_NAME name;
+
+    if (whpx_sysenter_msr(cs, msr, &slot, &name)) {
+        if (write) {
+            WHV_REGISTER_VALUE reg = {
+                .Reg64 = is_host_cpu_intel() ? *value : (uint32_t)*value,
+            };
+
+            *slot = *value;
+            whp_dispatch.WHvSetVirtualProcessorRegisters(
+                whpx_global.partition, cs->cpu_index, &name, 1, &reg);
+        } else {
+            *value = *slot;
+        }
+        return true;
+    }
+
+    /*
+     * Intel's MSRs that Hyper-V refuses or omits, kept here as KVM keeps them
+     * for an Intel guest: macOS reads MSR_CORE_THREAD_COUNT
+     * (x86_validate_topology) and MISC_ENABLE at boot and panics if they fault
+     * or return zero.
+     */
+    switch (msr) {
+    case MSR_CORE_THREAD_COUNT:
+        if (write) {
+            return false;
+        }
+        *value = cpu_x86_get_msr_core_thread_count(cpu);
+        return true;
+    case MSR_IA32_SYSENTER_CS:
+        if (write) {
+            env->sysenter_cs = *value;
+        } else {
+            *value = env->sysenter_cs;
+        }
+        return true;
+    case MSR_IA32_MISC_ENABLE:
+        slot = &env->msr_ia32_misc_enable;
+        break;
+    case MSR_IA32_FEATURE_CONTROL:
+        slot = &env->msr_ia32_feature_control;
+        break;
+    case 0xce: /* MSR_PLATFORM_INFO */
+        if (!write) {
+            *value = 0;
+        }
+        return true;
+    default:
+        return false;
+    }
+
+    if (write) {
+        *slot = *value;
+    } else {
+        *value = *slot;
+    }
+    return true;
+}
+
 static bool whpx_simulate_rdmsr(CPUState *cs)
 {
     X86CPU *cpu = X86_CPU(cs);
     CPUX86State *env = &cpu->env;
     uint32_t msr = ECX(env);
     uint64_t val = 0;
-    uint64_t *slot;
-    WHV_REGISTER_NAME name;
 
-    if (whpx_sysenter_msr(cs, msr, &slot, &name)) {
-        RAX(env) = (uint32_t)*slot;
-        RDX(env) = (uint32_t)(*slot >> 32);
-        return 0;
-    }
-
-    /*
-     * Intel's MSRs that Hyper-V on an AMD host answers with #GP, kept here
-     * as KVM keeps them for an Intel guest: macOS reads MISC_ENABLE at boot
-     * (commpage_post_ucode_update) and panicked on the #GP.
-     */
-    switch (msr) {
-    case MSR_IA32_MISC_ENABLE:
-        val = env->msr_ia32_misc_enable;
-        break;
-    case MSR_IA32_FEATURE_CONTROL:
-        val = env->msr_ia32_feature_control;
-        break;
-    case 0xce: /* MSR_PLATFORM_INFO */
-        val = 0;
-        break;
-    default:
+    if (!whpx_access_msr(cs, msr, false, &val)) {
         error_report("WHPX: unknown msr 0x%x", msr);
-        x86_emul_raise_exception(&X86_CPU(cpu)->env, EXCP0D_GPF, 0);
+        x86_emul_raise_exception(env, EXCP0D_GPF, 0);
         return 1;
-        break;
     }
 
     RAX(env) = (uint32_t)val;
@@ -1701,33 +1775,11 @@ static bool whpx_simulate_wrmsr(CPUState *cs)
     CPUX86State *env = &cpu->env;
     uint32_t msr = ECX(env);
     uint64_t data = ((uint64_t)EDX(env) << 32) | EAX(env);
-    uint64_t *slot;
-    WHV_REGISTER_NAME name;
 
-    if (whpx_sysenter_msr(cs, msr, &slot, &name)) {
-        WHV_REGISTER_VALUE reg = {.Reg64 = (uint32_t)data};
-
-        *slot = data;
-        whp_dispatch.WHvSetVirtualProcessorRegisters(whpx_global.partition,
-                                                     cs->cpu_index, &name, 1,
-                                                     &reg);
-        return 0;
-    }
-
-    switch (msr) {
-    case MSR_IA32_MISC_ENABLE:
-        env->msr_ia32_misc_enable = data;
-        break;
-    case MSR_IA32_FEATURE_CONTROL:
-        env->msr_ia32_feature_control = data;
-        break;
-    case 0xce: /* MSR_PLATFORM_INFO */
-        break;
-    default:
+    if (!whpx_access_msr(cs, msr, true, &data)) {
         error_report("WHPX: unknown msr 0x%x val %llx", msr, data);
-        x86_emul_raise_exception(&X86_CPU(cpu)->env, EXCP0D_GPF, 0);
+        x86_emul_raise_exception(env, EXCP0D_GPF, 0);
         return 1;
-        break;
     }
 
     return 0;
@@ -2942,6 +2994,13 @@ int whpx_vcpu_run(CPUState *cpu)
                 && !whpx_irqchip_in_kernel()) {
                 is_known_msr = 1;
                 val = X86_CPU(cpu)->env.apic_bus_freq;
+            }
+
+            if (whpx_access_msr(cpu,
+                                vcpu->exit_ctx.MsrAccess.MsrNumber,
+                                vcpu->exit_ctx.MsrAccess.AccessInfo.IsWrite,
+                                &val)) {
+                is_known_msr = 1;
             }
 
             if (vcpu->exit_ctx.MsrAccess.MsrNumber == MSR_IA32_APICBASE) {
